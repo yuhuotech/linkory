@@ -42,7 +42,8 @@ class ApiClient {
     if (body != null) req.body = jsonEncode(body);
     final http.Response res;
     try {
-      res = await http.Response.fromStream(await _http.send(req).timeout(const Duration(seconds: 15)));
+      final streamed = await _http.send(req).timeout(const Duration(seconds: 15));
+      res = await http.Response.fromStream(streamed).timeout(const Duration(seconds: 15));
     } on Exception catch (e) {
       throw ApiException(0, 'network', '无法连接服务器：$e');
     }
@@ -52,13 +53,50 @@ class ApiClient {
     if (res.statusCode >= 400) {
       try {
         final j = jsonDecode(utf8.decode(res.bodyBytes));
-        throw ApiException(res.statusCode, j['code'] ?? 'error', j['message'] ?? '请求失败');
+        if (j is Map<String, dynamic>) {
+          throw ApiException(
+            res.statusCode,
+            j['code']?.toString() ?? 'error',
+            j['message']?.toString() ?? '请求失败',
+          );
+        }
+      } on ApiException {
+        rethrow;
       } on FormatException {
-        throw ApiException(res.statusCode, 'error', '请求失败(${res.statusCode})');
+        // fall through to generic error
       }
+      throw ApiException(res.statusCode, 'error', '请求失败(${res.statusCode})');
     }
     if (res.bodyBytes.isEmpty) return null;
     return jsonDecode(utf8.decode(res.bodyBytes));
+  }
+
+  /// Renews the access token (deduplicated across concurrent callers). Used by streaming transfers
+  /// that do not go through [request].
+  Future<bool> refreshToken() => _refresh();
+
+  /// Proactively refreshes the access token when it is empty or a JWT expiring within [skew].
+  Future<bool> ensureFreshToken({Duration skew = const Duration(seconds: 30)}) async {
+    final t = tokens;
+    if (t == null) return false;
+    if (t.access.isEmpty) return _refresh();
+    final exp = _jwtExpSeconds(t.access);
+    if (exp == null) return true; // opaque/test token; let server validate
+    final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    if (nowSec + skew.inSeconds >= exp) return _refresh();
+    return true;
+  }
+
+  static int? _jwtExpSeconds(String jwt) {
+    final parts = jwt.split('.');
+    if (parts.length != 3) return null;
+    try {
+      final payload = jsonDecode(utf8.decode(base64Url.decode(base64Url.normalize(parts[1]))));
+      if (payload is Map<String, dynamic> && payload['exp'] is num) {
+        return (payload['exp'] as num).toInt();
+      }
+    } catch (_) {}
+    return null;
   }
 
   Future<bool> _refresh() => _refreshing ??= _doRefresh().whenComplete(() => _refreshing = null);
@@ -68,11 +106,16 @@ class ApiClient {
     if (t == null) return false;
     try {
       final j = await request('POST', '/auth/refresh', body: {'refresh_token': t.refresh}, auth: false, retry: false);
-      tokens = Tokens(j['access_token'], j['refresh_token']);
-      await onTokens?.call(tokens!); // persist before anyone uses the new token: a lost rotation means re-login
+      if (!identical(tokens, t)) return false; // signed out or switched accounts while refresh was in flight
+      if (j is! Map<String, dynamic> || j['access_token'] is! String || j['refresh_token'] is! String) {
+        return false;
+      }
+      final next = Tokens(j['access_token'] as String, j['refresh_token'] as String);
+      tokens = next;
+      await onTokens?.call(next); // persist before anyone uses the new token: a lost rotation means re-login
       return true;
     } on ApiException catch (e) {
-      if (e.status == 401) {
+      if (e.status == 401 && identical(tokens, t)) {
         tokens = null;
         onAuthLost?.call();
       }

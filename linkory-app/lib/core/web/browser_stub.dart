@@ -40,7 +40,11 @@ Stream<Uint8List> browserReadChunks(BrowserFile f, {int chunk = 4 << 20}) => con
 
 BrowserUpload browserUpload(String url, Map<String, String> headers, BrowserFile f) => BrowserUpload(Future.value(0), () {});
 
-Future<BrowserResponse> browserFetch(String url, Map<String, String> headers) async =>
+Future<BrowserResponse> browserFetch(
+  String url,
+  Map<String, String> headers, {
+  void Function(void Function())? onAbort,
+}) async =>
     BrowserResponse(0, const Stream.empty(), () {});
 
 /// null = the user cancelled. Throws [StateError] when the file is too big for this browser.

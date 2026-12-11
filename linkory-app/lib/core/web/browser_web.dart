@@ -100,7 +100,11 @@ Future<bool> browserLockAcquire({required void Function() onLost, bool steal = f
   }).toJS;
   final request = web.window.navigator.locks.request('linkory-session', web.LockOptions(ifAvailable: !steal, steal: steal), callback);
   unawaited(request.toDart.then<void>((_) {}, onError: (Object _) {
-    if (got.isCompleted) onLost(); // rejected after we held it: another tab stole the lock
+    if (got.isCompleted) {
+      onLost(); // rejected after we held it: another tab stole the lock
+    } else {
+      got.complete(true); // lock API rejected before acquisition; do not hang startup
+    }
   }));
   return got.future;
 }
@@ -136,6 +140,7 @@ Future<List<BrowserFile>> browserPickFiles() {
 Future<BrowserFile?> browserFileFromUrl(String url, String name) async {
   try {
     final res = await web.window.fetch(url.toJS).toDart;
+    if (!res.ok) return null;
     final blob = await res.blob().toDart;
     return BrowserFile(name, blob.size, blob);
   } catch (_) {
@@ -166,8 +171,14 @@ BrowserUpload browserUpload(String url, Map<String, String> headers, BrowserFile
   return BrowserUpload(done.future, () => xhr.abort());
 }
 
-Future<BrowserResponse> browserFetch(String url, Map<String, String> headers) async {
+Future<BrowserResponse> browserFetch(
+  String url,
+  Map<String, String> headers, {
+  void Function(void Function())? onAbort,
+}) async {
   final ctrl = web.AbortController();
+  void abort() => ctrl.abort();
+  onAbort?.call(abort);
   final res = await web.window.fetch(url.toJS, web.RequestInit(method: 'GET', headers: headers.jsify()! as web.HeadersInit, signal: ctrl.signal)).toDart;
   Stream<Uint8List> body() async* {
     final reader = res.body?.getReader() as web.ReadableStreamDefaultReader?;
@@ -179,7 +190,7 @@ Future<BrowserResponse> browserFetch(String url, Map<String, String> headers) as
     }
   }
 
-  return BrowserResponse(res.status, body(), () => ctrl.abort());
+  return BrowserResponse(res.status, body(), abort);
 }
 
 bool _canSaveToDisk() => (web.window as JSObject).has('showSaveFilePicker');
@@ -219,10 +230,12 @@ class _MemoryTarget implements BrowserSaveTarget {
   final String _name;
   final _parts = <JSAny>[];
   @override
-  Future<void> write(Uint8List chunk) async => _parts.add(web.Blob([chunk.toJS].toJS)); // Blobs may be spilled to disk by the browser
+  Future<void> write(Uint8List chunk) async => _parts.add(chunk.toJS);
   @override
   Future<void> finish() async {
-    final url = web.URL.createObjectURL(web.Blob(_parts.toJS));
+    final blob = web.Blob(_parts.toJS);
+    _parts.clear();
+    final url = web.URL.createObjectURL(blob);
     final a = web.document.createElement('a') as web.HTMLAnchorElement
       ..href = url
       ..download = _name

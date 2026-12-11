@@ -65,18 +65,21 @@ class SessionController extends Notifier<SessionState> {
     _p = ref.read(prefsProvider);
     _sec = ref.read(secretsProvider);
     final refresh = _sec.get('refresh');
+    final savedServer = _p.getString('device_server') ?? '';
+    final serverMismatch = serverIsFixed && savedServer.isNotEmpty && !sameServerIdentity(savedServer, defaultServer);
     // The refresh token is what keeps you signed in; a missing/expired access token is simply renewed.
-    final loggedIn = refresh != null && _p.getString('device_id') != null;
+    final loggedIn = refresh != null && _p.getString('device_id') != null && !serverMismatch;
     return SessionState(
       status: loggedIn ? AuthStatus.loggedIn : AuthStatus.loggedOut,
       serverUrl: serverIsFixed ? defaultServer : (_p.getString('server_url') ?? defaultServer),
-      username: _p.getString('username') ?? '',
-      deviceId: _p.getString('device_id') ?? '',
+      username: serverMismatch ? '' : (_p.getString('username') ?? ''),
+      deviceId: serverMismatch ? '' : (_p.getString('device_id') ?? ''),
     );
   }
 
   /// Called once after the providers are wired so the API client holds the persisted tokens.
   void restoreTokens(ApiClient api) {
+    if (state.status != AuthStatus.loggedIn) return;
     final a = _sec.get('access'), r = _sec.get('refresh');
     if (r != null) api.tokens = Tokens(a ?? '', r);
   }
@@ -122,14 +125,17 @@ class SessionController extends Notifier<SessionState> {
     try {
       await api.request('POST', '/auth/logout');
     } catch (_) {}
-    _authLost();
+    await _clearAuth();
   }
 
   void _authLost() {
+    _clearAuth();
+  }
+
+  Future<void> _clearAuth() async {
     ref.read(apiProvider).tokens = null;
-    _sec.remove('access');
-    _sec.remove('refresh');
     state = state.copyWith(status: AuthStatus.loggedOut);
+    await Future.wait([_sec.remove('access'), _sec.remove('refresh')]);
   }
 
   Future<void> _saveTokens(Tokens t) async {
