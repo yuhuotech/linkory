@@ -181,6 +181,66 @@ void main() {
     expect(c.read(updateProvider).error, contains('文件名'));
   });
 
+  test('prerelease asset cannot satisfy a final release tag via version-prefix collision', () async {
+    const rcAsset = 'Linkory-0.2.0-rc1-linux-amd64.deb';
+    final rcSums = '${crypto.sha256.convert(pkg)}  $rcAsset\n';
+    final rcSig = (await Ed25519().sign(utf8.encode(rcSums), keyPair: key)).bytes;
+    final m = await FakeMirror((u) {
+      if (u == '$api/releases?per_page=15') return utf8.encode(releaseJson(name: rcAsset));
+      if (u.endsWith('/SHA256SUMS.txt')) return utf8.encode(rcSums);
+      if (u.endsWith('/SHA256SUMS.txt.sig')) return rcSig;
+      if (u.endsWith(rcAsset)) return pkg;
+      return null;
+    }).start();
+    addTearDown(m.stop);
+    final (c, installed) = await container([m.base], planAsset: rcAsset);
+    final n = c.read(updateProvider.notifier);
+    await n.setSource(UpdateSource.mirror, recheck: false);
+    await n.check(manual: true);
+    await n.install();
+    expect(installed, isEmpty);
+    expect(c.read(updateProvider).error, contains('文件名'));
+  });
+
+  test('malformed non-64-byte signature reports a clean signature error', () async {
+    final m = await FakeMirror((u) => good(u, sigBytes: utf8.encode('<html>error</html>'))).start();
+    addTearDown(m.stop);
+    final (c, installed) = await container([m.base]);
+    final n = c.read(updateProvider.notifier);
+    await n.setSource(UpdateSource.mirror, recheck: false);
+    await n.check(manual: true);
+    await n.install();
+    expect(installed, isEmpty);
+    expect(c.read(updateProvider).error, contains('签名无效'));
+  });
+
+  test('cancelDownload while fetching SHA256SUMS aborts install without running installer or setting error', () async {
+    final releaseSums = Completer<void>();
+    final sumsRequested = Completer<void>();
+    final m = await FakeMirror((u) async {
+      if (u.endsWith('/SHA256SUMS.txt')) {
+        if (!sumsRequested.isCompleted) sumsRequested.complete();
+        await releaseSums.future;
+      }
+      return good(u);
+    }).start();
+    addTearDown(m.stop);
+    final (c, installed) = await container([m.base]);
+    final n = c.read(updateProvider.notifier);
+    await n.setSource(UpdateSource.mirror, recheck: false);
+    await n.check(manual: true);
+
+    final fut = n.install();
+    await sumsRequested.future;
+    n.cancelDownload();
+    releaseSums.complete();
+    await fut;
+
+    expect(installed, isEmpty);
+    expect(c.read(updateProvider).phase, UpdatePhase.idle);
+    expect(c.read(updateProvider).error, isNull);
+  });
+
   test('official mode never touches the mirrors; when GitHub is unreachable the error says how to switch', () async {
     final m = await FakeMirror(good).start();
     addTearDown(m.stop);

@@ -41,6 +41,20 @@ void main() {
       expect(latestRelease(feed, includePrerelease: false)?.tag, 'v0.1.0');
       expect(latestRelease(feed, includePrerelease: true)?.tag, 'v0.2.0-rc1');
     });
+    test('treats semver prerelease tags as prereleases even if feed sets prerelease=false', () {
+      final feed = [rel('v0.2.0-rc1', pre: false), rel('v0.1.0')];
+      expect(latestRelease(feed, includePrerelease: false)?.tag, 'v0.1.0');
+      expect(latestRelease(feed, includePrerelease: true)?.tag, 'v0.2.0-rc1');
+    });
+    test('safeReleasePageUrl allows only same-origin https release URLs', () {
+      const base = 'https://github.com/yuhuotech/linkory/releases';
+      expect(safeReleasePageUrl('$base/tag/v0.2.0', base), '$base/tag/v0.2.0');
+      expect(safeReleasePageUrl('https://evil.example/linkory.exe', base), base);
+      expect(safeReleasePageUrl('file:///etc/passwd', base), base);
+      expect(safeReleasePageUrl('https://evil@github.com/yuhuotech/linkory/releases/tag/v0.2.0', base), base);
+      expect(safeReleasePageUrl('https://github.com/other/repo/releases', base), base);
+      expect(safeReleasePageUrl('not a url', base), base);
+    });
     test('empty or unusable feed gives nothing', () {
       expect(latestRelease([], includePrerelease: true), isNull);
       expect(latestRelease([rel('nightly')], includePrerelease: true), isNull);

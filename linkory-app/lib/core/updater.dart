@@ -159,6 +159,34 @@ class UpdateInfo {
       assets.where((a) => a.name == name).firstOrNull;
 }
 
+const _knownAssetSuffixes = [
+  '-macos.zip',
+  '-windows-x64-setup.exe',
+  '-linux-amd64.deb',
+  '-linux-x64.tar.gz',
+  '-android.apk',
+];
+
+/// Verifies [assetName] is an exact match for [version] and its platform suffix, preventing
+/// prefix collisions such as pairing tag `v0.2.0` with a validly signed `Linkory-0.2.0-rc1-*` asset.
+bool assetMatchesVersion(String assetName, SemVer version, {String? expectedSuffix}) {
+  if (expectedSuffix != null) return assetName == 'Linkory-$version$expectedSuffix';
+  return _knownAssetSuffixes.any((s) => assetName == 'Linkory-$version$s');
+}
+
+/// Validates a feed-provided release page URL against [fallbackBase] (untrusted mirrors supply JSON
+/// without signatures, so opening an arbitrary `html_url` could phish or invoke OS URI schemes).
+String safeReleasePageUrl(String? candidate, String fallbackBase) {
+  final base = Uri.tryParse(fallbackBase);
+  final uri = candidate == null ? null : Uri.tryParse(candidate.trim());
+  if (base == null || uri == null) return fallbackBase;
+  if (uri.scheme != 'https' || uri.userInfo.isNotEmpty) return fallbackBase;
+  if (uri.host.toLowerCase() != base.host.toLowerCase() || uri.port != base.port) return fallbackBase;
+  final prefix = base.path.endsWith('/') ? base.path : '${base.path}/';
+  if (uri.path != base.path && !uri.path.startsWith(prefix)) return fallbackBase;
+  return uri.toString();
+}
+
 /// Newest non-draft release (optionally including pre-releases) from a GitHub "list releases" body.
 UpdateInfo? latestRelease(
   List<dynamic> releases, {
@@ -167,10 +195,10 @@ UpdateInfo? latestRelease(
   UpdateInfo? best;
   for (final r in releases.whereType<Map<String, dynamic>>()) {
     if (r['draft'] == true) continue;
-    final pre = r['prerelease'] == true;
-    if (pre && !includePrerelease) continue;
     final v = SemVer.tryParse('${r['tag_name']}');
     if (v == null) continue;
+    final pre = r['prerelease'] == true || v.isPrerelease;
+    if (pre && !includePrerelease) continue;
     if (best != null && v.compareTo(best.version) <= 0) continue;
     best = UpdateInfo(
       version: v,
@@ -311,6 +339,7 @@ final updateProvider = NotifierProvider<UpdateNotifier, UpdateState>(
 class UpdateNotifier extends Notifier<UpdateState> {
   Timer? _timer, _firstCheckTimer, _retryTimer;
   int _retryAttempts = 0;
+  int _installGen = 0;
   http.Client? _dl;
   late final _current =
       SemVer.tryParse(appVersion) ?? SemVer(0, 0, 0, const []);
@@ -485,7 +514,7 @@ class UpdateNotifier extends Notifier<UpdateState> {
           body = p.getString('update_feed') ?? '[]';
           await r.stream.drain<void>();
         } else if (r.statusCode == 200) {
-          body = utf8.decode(await r.stream.toBytes());
+          body = utf8.decode(await r.stream.toBytes().timeout(const Duration(seconds: 60)));
           final tag = r.headers['etag'];
           if (direct && tag != null) {
             await p.setString('update_etag', tag);
@@ -509,6 +538,9 @@ class UpdateNotifier extends Notifier<UpdateState> {
       if (manual && newer != null && state.ignored == newer.tag) {
         await p.remove('update_ignored');
       }
+      final plan = newer == null
+          ? null
+          : await _cfg.planFor(newer.assets.map((a) => a.name).toList());
       if (!ref.mounted) return;
       _retryAttempts = 0;
       state = state.copyWith(
@@ -519,9 +551,7 @@ class UpdateNotifier extends Notifier<UpdateState> {
         ignored: manual && newer != null && state.ignored == newer.tag
             ? ''
             : null,
-        install: newer == null
-            ? null
-            : await _cfg.planFor(newer.assets.map((a) => a.name).toList()),
+        install: plan,
       );
       Log.info(
         'update',
@@ -551,8 +581,12 @@ class UpdateNotifier extends Notifier<UpdateState> {
   }
 
   Future<void> openReleasePage() async {
-    final url = state.latest?.pageUrl ?? _cfg.releasesUrl;
-    await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
+    final url = safeReleasePageUrl(state.latest?.pageUrl, _cfg.releasesUrl);
+    try {
+      await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
+    } catch (e) {
+      Log.warn('update', 'openReleasePage failed: $e');
+    }
   }
 
   /// Download the package for this platform, verify it (signed SHA256SUMS.txt → file hash), hand over to the installer.
@@ -563,15 +597,19 @@ class UpdateNotifier extends Notifier<UpdateState> {
     }
     final asset = info.asset(plan.assetName!);
     if (asset == null) return;
+    final gen = ++_installGen;
+    bool cancelled() => !ref.mounted || gen != _installGen;
+    Directory? dir;
+    var handedOff = false;
     state = state.copyWith(
       phase: UpdatePhase.downloading,
       progress: 0,
       error: null,
     );
     try {
-      // A release's files are named after its own version; this stops a tampered feed from pairing a
-      // newer-looking tag with an older (validly signed) package.
-      if (!asset.name.startsWith('Linkory-${info.version}-')) {
+      // Exact version + platform suffix match stops a tampered feed from pairing a final tag
+      // (v0.2.0) with a validly signed older or prerelease package (Linkory-0.2.0-rc1-*).
+      if (!assetMatchesVersion(asset.name, info.version, expectedSuffix: plan.expectedSuffix)) {
         throw '安装包文件名与版本不符，已中止';
       }
 
@@ -581,17 +619,25 @@ class UpdateNotifier extends Notifier<UpdateState> {
         throw '发布缺少校验文件（SHA256SUMS.txt / .sig），无法安全更新，请前往下载页手动下载';
       }
       final sumsBytes = await _getBytes(sums.url);
+      if (cancelled()) return;
       final sigBytes = await _getBytes(sig.url);
-      final ok = await cg.Ed25519().verify(
-        sumsBytes,
-        signature: cg.Signature(
-          sigBytes,
-          publicKey: cg.SimplePublicKey(
-            base64Decode(_cfg.publicKeyB64),
-            type: cg.KeyPairType.ed25519,
+      if (cancelled()) return;
+      bool ok;
+      try {
+        ok = await cg.Ed25519().verify(
+          sumsBytes,
+          signature: cg.Signature(
+            sigBytes,
+            publicKey: cg.SimplePublicKey(
+              base64Decode(_cfg.publicKeyB64),
+              type: cg.KeyPairType.ed25519,
+            ),
           ),
-        ),
-      );
+        );
+      } catch (_) {
+        ok = false;
+      }
+      if (cancelled()) return;
       if (!ok) throw '更新校验文件的签名无效（可能被篡改），已中止';
       final want = sha256For(utf8.decode(sumsBytes), asset.name);
       if (want == null) throw 'SHA256SUMS.txt 中没有 ${asset.name}';
@@ -600,50 +646,73 @@ class UpdateNotifier extends Notifier<UpdateState> {
       final base = Platform.isAndroid
           ? await getTemporaryDirectory()
           : Directory.systemTemp;
-      final dir = await base.createTemp('linkory-update-');
+      if (cancelled()) return;
+      dir = await base.createTemp('linkory-update-');
       final file = File('${dir.path}${Platform.pathSeparator}${asset.name}');
-      _dl = http.Client();
-      final resp = await _get(
-        asset.url,
-        _dl!,
-        headers: {'User-Agent': 'linkory/$appVersion'},
-        headerTimeout: const Duration(seconds: 30),
-      );
-      if (resp.statusCode != 200) throw '下载失败（HTTP ${resp.statusCode}）';
-      final total = resp.contentLength ?? asset.size;
-      final sink = file.openWrite();
-      var got = 0, lastTick = DateTime.now();
-      await for (final chunk in resp.stream) {
-        sink.add(chunk);
-        got += chunk.length;
-        if (total > 0 &&
-            DateTime.now().difference(lastTick).inMilliseconds > 100) {
-          lastTick = DateTime.now();
-          state = state.copyWith(progress: (got / total).clamp(0.0, 1.0));
+      final dl = http.Client();
+      _dl = dl;
+      try {
+        final resp = await _get(
+          asset.url,
+          dl,
+          headers: {'User-Agent': 'linkory/$appVersion'},
+          headerTimeout: const Duration(seconds: 30),
+        );
+        if (cancelled()) return;
+        if (resp.statusCode != 200) {
+          await resp.stream.drain<void>();
+          throw '下载失败（HTTP ${resp.statusCode}）';
         }
+        final total = resp.contentLength ?? asset.size;
+        final sink = file.openWrite();
+        var got = 0, lastTick = DateTime.now();
+        try {
+          await for (final chunk in resp.stream.timeout(const Duration(seconds: 60))) {
+            if (cancelled()) return;
+            sink.add(chunk);
+            got += chunk.length;
+            if (total > 0 &&
+                DateTime.now().difference(lastTick).inMilliseconds > 100) {
+              lastTick = DateTime.now();
+              state = state.copyWith(progress: (got / total).clamp(0.0, 1.0));
+            }
+          }
+        } finally {
+          await sink.close();
+        }
+      } finally {
+        if (identical(_dl, dl)) _dl = null;
+        dl.close();
       }
-      await sink.close();
-      _dl?.close();
-      _dl = null;
+      if (cancelled()) return;
 
       final have = (await crypto.sha256.bind(file.openRead()).first).toString();
+      if (cancelled()) return;
       if (have != want) {
-        await dir.delete(recursive: true);
         throw '安装包校验失败（SHA-256 不一致），已丢弃';
       }
       state = state.copyWith(phase: UpdatePhase.installing, progress: 1);
       await plan.install(file);
+      handedOff = true;
       // On success the installer restarts the app; if we are still here, it was handed to the system.
-      state = state.copyWith(phase: UpdatePhase.idle);
+      if (!cancelled()) state = state.copyWith(phase: UpdatePhase.idle);
     } catch (e) {
+      if (cancelled()) return;
       Log.warn('update', 'install failed: $e');
       state = state.copyWith(phase: UpdatePhase.idle, error: '$e');
+    } finally {
+      if (!handedOff && dir != null) {
+        try {
+          await dir.delete(recursive: true);
+        } catch (_) {}
+      }
     }
   }
 
   void cancelDownload() {
+    _installGen++;
     _dl?.close();
     _dl = null;
-    state = state.copyWith(phase: UpdatePhase.idle, progress: 0);
+    state = state.copyWith(phase: UpdatePhase.idle, progress: 0, error: null);
   }
 }

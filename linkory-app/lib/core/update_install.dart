@@ -9,10 +9,10 @@ import 'log.dart';
 /// How *this* installation can be updated: which release asset to download and what installing it means.
 /// When it cannot be done unattended, [manualReason] says why and the UI offers the release page only.
 class InstallPlan {
-  InstallPlan._(this.kind, this.assetName, this.manualReason, this._installer);
+  InstallPlan._(this.kind, this.assetName, this.expectedSuffix, this.manualReason, this._installer);
 
   final String kind; // dmg-zip | windows-setup | deb | tar | apk | manual
-  final String? assetName, manualReason;
+  final String? assetName, expectedSuffix, manualReason;
   final Future<void> Function(File pkg)? _installer;
 
   bool get canAutoInstall => assetName != null && _installer != null;
@@ -20,11 +20,12 @@ class InstallPlan {
 
   /// Test doubles for widget tests.
   @visibleForTesting
-  factory InstallPlan.fake(String asset, {Future<void> Function(File pkg)? onInstall}) => InstallPlan._('fake', asset, null, onInstall ?? (_) async {});
+  factory InstallPlan.fake(String asset, {String? expectedSuffix, Future<void> Function(File pkg)? onInstall}) =>
+      InstallPlan._('fake', asset, expectedSuffix, null, onInstall ?? (_) async {});
   @visibleForTesting
   factory InstallPlan.fakeManual(String why) => _manual(why);
 
-  static InstallPlan _manual(String why) => InstallPlan._('manual', null, why, null);
+  static InstallPlan _manual(String why) => InstallPlan._('manual', null, null, why, null);
 
   /// Chooses the asset and installer for this machine from the names the release offers.
   static Future<InstallPlan> forRelease(List<String> names) async {
@@ -54,17 +55,18 @@ class InstallPlan {
     if (bundle.startsWith('/Volumes/')) return _manual('请先把应用拖到「应用程序」文件夹，再使用自动更新');
     if (bundle.contains('/AppTranslocation/')) return _manual('应用正在被系统隔离运行，请先移到「应用程序」文件夹并重新打开');
     if (!_writable(Directory(File(bundle).parent.path))) return _manual('没有权限替换 $bundle，请手动更新');
-    return InstallPlan._('dmg-zip', asset, null, (pkg) => _installMac(pkg, bundle));
+    return InstallPlan._('dmg-zip', asset, '-macos.zip', null, (pkg) => _installMac(pkg, bundle));
   }
 
   static Future<void> _installMac(File zip, String bundle) async {
     final stage = await Directory.systemTemp.createTemp('linkory-stage-');
-    final r = await Process.run('/usr/bin/ditto', ['-x', '-k', zip.path, stage.path]);
-    if (r.exitCode != 0) throw '解压更新包失败';
-    final fresh = stage.listSync().whereType<Directory>().where((d) => d.path.endsWith('.app')).firstOrNull;
-    if (fresh == null) throw '更新包里没有应用';
-    final log = '${stage.path}/update.log';
-    await _runAfterExit('''
+    try {
+      final r = await Process.run('/usr/bin/ditto', ['-x', '-k', zip.path, stage.path]);
+      if (r.exitCode != 0) throw '解压更新包失败';
+      final fresh = stage.listSync().whereType<Directory>().where((d) => d.path.endsWith('.app')).firstOrNull;
+      if (fresh == null) throw '更新包里没有应用';
+      final log = '${stage.path}/update.log';
+      await _runAfterExit('''
 exec >>${_q(log)} 2>&1
 BUNDLE=${_q(bundle)}
 NEW=${_q(fresh.path)}
@@ -85,6 +87,12 @@ fi
 for i in 1 2 3 4 5 6 7 8; do /usr/bin/open "\$BUNDLE" && break; sleep 1; done
 rm -rf ${_q(zip.parent.path)}
 ''');
+    } catch (_) {
+      try {
+        await stage.delete(recursive: true);
+      } catch (_) {}
+      rethrow;
+    }
   }
 
   // ---- Windows: run the Inno Setup installer silently over the existing install --------------
@@ -96,7 +104,7 @@ rm -rf ${_q(zip.parent.path)}
     if (!File('$dir\\unins000.exe').existsSync()) {
       return _manual('当前是免安装版，不能原地更新。请下载安装程序，或解压新版覆盖');
     }
-    return InstallPlan._('windows-setup', asset, null, (pkg) async {
+    return InstallPlan._('windows-setup', asset, '-windows-x64-setup.exe', null, (pkg) async {
       // The installer closes/restarts the app itself (CloseApplications + a silent [Run] entry).
       await Process.start(pkg.path, ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS', '/FORCECLOSEAPPLICATIONS'],
           mode: ProcessStartMode.detached);
@@ -116,11 +124,11 @@ rm -rf ${_q(zip.parent.path)}
     if (viaDeb) {
       final asset = _find(names, (n) => n.endsWith('-linux-amd64.deb'));
       if (asset == null) return _manual('此版本没有 .deb 更新包');
-      return InstallPlan._('deb', asset, null, (pkg) => _installDeb(pkg, exe));
+      return InstallPlan._('deb', asset, '-linux-amd64.deb', null, (pkg) => _installDeb(pkg, exe));
     }
     final asset = _find(names, (n) => n.endsWith('-linux-x64.tar.gz'));
     if (asset != null && _writable(Directory(appDir))) {
-      return InstallPlan._('tar', asset, null, (pkg) => _installTar(pkg, appDir, exe));
+      return InstallPlan._('tar', asset, '-linux-x64.tar.gz', null, (pkg) => _installTar(pkg, appDir, exe));
     }
     return _manual('当前不是通过 .deb 安装的，且安装目录不可写。请用 .deb 安装包更新（sudo apt install ./Linkory-*.deb）');
   }
@@ -152,7 +160,7 @@ setsid ${_q(exe)} >/dev/null 2>&1 &
   static InstallPlan _android(List<String> names) {
     final asset = _find(names, (n) => n.endsWith('-android.apk'));
     if (asset == null) return _manual('此版本没有 Android 安装包');
-    return InstallPlan._('apk', asset, null, (pkg) async {
+    return InstallPlan._('apk', asset, '-android.apk', null, (pkg) async {
       const ch = MethodChannel('com.yuhuo.linkory/update');
       final r = await ch.invokeMethod<String>('installApk', pkg.path);
       if (r == 'need_permission') throw '请在系统设置里允许「连信」安装应用，然后再点一次「立即更新」';
