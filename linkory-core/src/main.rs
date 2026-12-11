@@ -31,7 +31,12 @@ fn secret(args: &[String]) -> [u8; 32] {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let id = || uuid_bytes(&need(&args, "--task")).unwrap_or_else(|| exit(2));
+    let id = || {
+        uuid_bytes(&need(&args, "--task")).unwrap_or_else(|| {
+            eprintln!("--task must be a valid UUID");
+            exit(2)
+        })
+    };
     match args.first().map(String::as_str) {
         Some("send") => {
             let r = send(need(&args, "--addr"), &id(), &secret(&args), &PathBuf::from(need(&args, "--file")), |_| {});
@@ -48,16 +53,30 @@ fn main() {
             }
         }
         Some("recv") => {
-            let l = TcpListener::bind(("0.0.0.0", need(&args, "--listen").parse().unwrap_or(0))).expect("bind");
+            let listen_port: u16 = need(&args, "--listen").parse().unwrap_or_else(|_| {
+                eprintln!("--listen must be a valid port (0-65535)");
+                exit(2)
+            });
+            let size: u64 = need(&args, "--size").parse().unwrap_or_else(|_| {
+                eprintln!("--size must be a non-negative integer");
+                exit(2)
+            });
+            let l = TcpListener::bind(("0.0.0.0", listen_port)).unwrap_or_else(|e| {
+                eprintln!("bind failed: {e}");
+                exit(1)
+            });
             println!("PORT {}", l.local_addr().unwrap().port());
             let inc = Incoming {
                 task_id: id(),
                 secret: secret(&args),
-                size: need(&args, "--size").parse().expect("--size"),
+                size,
                 sha256_hex: need(&args, "--sha256"),
                 part: PathBuf::from(need(&args, "--part")),
             };
-            let (mut s, _) = l.accept().expect("accept");
+            let (mut s, _) = l.accept().unwrap_or_else(|e| {
+                eprintln!("accept failed: {e}");
+                exit(1)
+            });
             let res = read_hello(&mut s).and_then(|(tid, ns)| {
                 if tid != inc.task_id {
                     return Err(std::io::Error::other("unknown task"));

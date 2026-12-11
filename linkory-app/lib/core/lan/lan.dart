@@ -9,6 +9,7 @@
 //   nonce = counter. type 0 = data, 1 = end. Finally receiver → sender: 1 byte (1 = verified OK).
 // `offset` is how many bytes the receiver already holds (resume).
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -27,24 +28,45 @@ const _handshakeTimeout = Duration(seconds: 10); // each step of the HMAC handsh
 const _frameTimeout = Duration(seconds: 30); // the next frame header / body while receiving
 const _finalAckTimeout = Duration(seconds: 60); // the receiver verifies the whole file before acking
 const _maxFrame = lanChunk + 64;
+const _maxConnections = 32;
+const _readerHighWater = 1 << 20; // pause socket reads when 1 MiB is buffered
+const _readerLowWater = 512 * 1024;
 final _rnd = Random.secure();
 
 Uint8List _rand(int n) =>
     Uint8List.fromList(List.generate(n, (_) => _rnd.nextInt(256)));
 
-Uint8List uuidBytes(String uuid) {
-  final h = uuid.replaceAll('-', '');
-  return Uint8List.fromList([
-    for (var i = 0; i < 32; i += 2) int.parse(h.substring(i, i + 2), radix: 16),
-  ]);
+int _hexNibble(int codeUnit) {
+  if (codeUnit >= 0x30 && codeUnit <= 0x39) return codeUnit - 0x30;
+  if (codeUnit >= 0x61 && codeUnit <= 0x66) return codeUnit - 0x61 + 10;
+  if (codeUnit >= 0x41 && codeUnit <= 0x46) return codeUnit - 0x41 + 10;
+  throw const FormatException('invalid hex character');
 }
 
-Uint8List hexToBytes(String h) => Uint8List.fromList([
-  for (var i = 0; i < h.length; i += 2)
-    int.parse(h.substring(i, i + 2), radix: 16),
-]);
+Uint8List hexToBytes(String h) {
+  if (h.length.isOdd) throw const FormatException('odd hex length');
+  final out = Uint8List(h.length >> 1);
+  for (var i = 0; i < out.length; i++) {
+    out[i] = (_hexNibble(h.codeUnitAt(i * 2)) << 4) |
+        _hexNibble(h.codeUnitAt(i * 2 + 1));
+  }
+  return out;
+}
+
+Uint8List uuidBytes(String uuid) {
+  final h = uuid.replaceAll('-', '');
+  if (h.length != 32) throw const FormatException('invalid uuid');
+  return hexToBytes(h);
+}
 
 Uint8List _u64(int v) => (ByteData(8)..setUint64(0, v)).buffer.asUint8List();
+
+Uint8List _packFrame(Uint8List f) {
+  final pkt = Uint8List(4 + f.length);
+  ByteData.sublistView(pkt, 0, 4).setUint32(0, f.length);
+  pkt.setRange(4, pkt.length, f);
+  return pkt;
+}
 
 Uint8List _proof(
   Uint8List secret,
@@ -75,13 +97,18 @@ bool _eq(List<int> a, List<int> b) {
   return d == 0;
 }
 
-/// Buffered exact-length reads over a socket stream.
+/// Buffered exact-length reads over a socket stream with bounded backpressure.
 class _Reader {
   _Reader(Stream<Uint8List> s) {
     _sub = s.listen(
       (d) {
-        _q.add(d);
+        if (d.isEmpty) return;
+        _q.addLast(d);
         _have += d.length;
+        if (_have >= _readerHighWater && !_paused) {
+          _paused = true;
+          _sub.pause();
+        }
         _wake();
       },
       onDone: () {
@@ -95,8 +122,9 @@ class _Reader {
     );
   }
   late final StreamSubscription<Uint8List> _sub;
-  final _q = <Uint8List>[];
+  final _q = Queue<Uint8List>();
   int _have = 0;
+  bool _paused = false;
   bool _closed = false;
   Completer<void>? _w;
 
@@ -121,17 +149,19 @@ class _Reader {
     final out = Uint8List(n);
     var o = 0;
     while (o < n) {
-      final h = _q.first;
+      final h = _q.removeFirst();
       final take = min(h.length, n - o);
       out.setRange(o, o + take, h);
       o += take;
-      if (take == h.length) {
-        _q.removeAt(0);
-      } else {
-        _q[0] = Uint8List.sublistView(h, take);
+      if (take < h.length) {
+        _q.addFirst(Uint8List.sublistView(h, take));
       }
     }
     _have -= n;
+    if (_paused && _have < _readerLowWater && !_closed) {
+      _paused = false;
+      _sub.resume();
+    }
     return out;
   }
 
@@ -149,34 +179,49 @@ class _Aead {
     Uint8List ns,
     Uint8List nr,
   ) async {
+    final salt = Uint8List(ns.length + nr.length)
+      ..setRange(0, ns.length, ns)
+      ..setRange(ns.length, ns.length + nr.length, nr);
     final k = await Hkdf(hmac: Hmac.sha256(), outputLength: 32).deriveKey(
       secretKey: SecretKey(secret),
-      nonce: [...ns, ...nr],
+      nonce: salt,
       info: utf8.encode('linkory-lan-v1'),
     );
     return _Aead(k);
   }
 
-  List<int> _nonce() => [0, 0, 0, 0, ..._u64(_n++)];
+  Uint8List _nonce() {
+    final b = Uint8List(12);
+    ByteData.sublistView(b).setUint64(4, _n++);
+    return b;
+  }
 
   Future<Uint8List> seal(int type, List<int> payload) async {
-    final box = await _alg.encrypt(
-      [type, ...payload],
-      secretKey: _key,
-      nonce: _nonce(),
-    );
-    return Uint8List.fromList([...box.cipherText, ...box.mac.bytes]);
+    final plain = Uint8List(1 + payload.length);
+    plain[0] = type;
+    if (payload.isNotEmpty) plain.setRange(1, plain.length, payload);
+    final box = await _alg.encrypt(plain, secretKey: _key, nonce: _nonce());
+    final ct = box.cipherText;
+    final mac = box.mac.bytes;
+    final out = Uint8List(ct.length + mac.length);
+    out.setRange(0, ct.length, ct);
+    out.setRange(ct.length, out.length, mac);
+    return out;
   }
 
   Future<(int, Uint8List)> open(Uint8List frame) async {
     if (frame.length < 17) throw const FormatException('short frame');
     final box = SecretBox(
-      frame.sublist(0, frame.length - 16),
+      Uint8List.sublistView(frame, 0, frame.length - 16),
       nonce: _nonce(),
-      mac: Mac(frame.sublist(frame.length - 16)),
+      mac: Mac(Uint8List.sublistView(frame, frame.length - 16)),
     );
     final plain = await _alg.decrypt(box, secretKey: _key);
-    return (plain[0], Uint8List.fromList(plain.sublist(1)));
+    if (plain.isEmpty) throw const FormatException('empty frame');
+    final body = plain is Uint8List
+        ? Uint8List.sublistView(plain, 1)
+        : Uint8List.fromList(plain.sublist(1));
+    return (plain[0], body);
   }
 }
 
@@ -229,7 +274,7 @@ Future<LanSendOutcome> lanSend({
   try {
     sock.add(_proof(secret, 'S', id, ns, nr, offset));
     final len = await file.length();
-    if (offset > len) return LanSendOutcome.failed;
+    if (offset < 0 || offset > len) return LanSendOutcome.failed;
 
     final aead = await _Aead.derive(secret, ns, nr);
     var sent = offset;
@@ -242,23 +287,17 @@ Future<LanSendOutcome> lanSend({
         final buf = await raf.read(min(lanChunk, len - sent));
         if (buf.isEmpty) return LanSendOutcome.failed;
         final f = await aead.seal(0, buf);
-        sock.add([
-          ...(ByteData(4)..setUint32(0, f.length)).buffer.asUint8List(),
-          ...f,
-        ]);
+        sock.add(_packFrame(f));
         sent += buf.length;
         onProgress?.call(sent);
-        await sock.flush(); // back-pressure: keep memory flat
+        await sock.flush().timeout(_frameTimeout); // back-pressure: keep memory flat
       }
     } finally {
       await raf.close();
     }
     final end = await aead.seal(1, const []);
-    sock.add([
-      ...(ByteData(4)..setUint32(0, end.length)).buffer.asUint8List(),
-      ...end,
-    ]);
-    await sock.flush();
+    sock.add(_packFrame(end));
+    await sock.flush().timeout(_frameTimeout);
     final ack = await r.read(1, timeout: _finalAckTimeout);
     return ack[0] == 1 ? LanSendOutcome.ok : LanSendOutcome.rejected;
   } catch (e) {
@@ -373,6 +412,8 @@ class LanListener {
   final ServerSocket _server;
   final LanHooks _hooks;
   final _active = <String>{};
+  final _sockets = <Socket>{};
+  bool _closed = false;
 
   int get port => _server.port;
 
@@ -382,9 +423,21 @@ class LanListener {
         hooks,
       );
 
-  Future<void> close() => _server.close();
+  Future<void> close() async {
+    _closed = true;
+    await _server.close();
+    for (final s in _sockets.toList()) {
+      s.destroy();
+    }
+    _sockets.clear();
+  }
 
   Future<void> _handle(Socket sock) async {
+    if (_closed || _sockets.length >= _maxConnections) {
+      sock.destroy();
+      return;
+    }
+    _sockets.add(sock);
     sock.done.ignore();
     sock.setOption(SocketOption.tcpNoDelay, true);
     final r = _Reader(sock);
@@ -406,11 +459,14 @@ class LanListener {
         return;
       }
 
-      // Resume point = bytes already held. Only the length goes into the proof; the digest of that
-      // prefix is computed after the peer authenticated (cheap probes cost nothing).
-      var have = task.part.existsSync() ? task.part.lengthSync() : 0;
-      if (have > task.size) {
-        await task.part.delete();
+      // Resume point = bytes already held. Never mutate disk or hash before the peer authenticates.
+      var have = 0;
+      try {
+        if (await task.part.exists()) {
+          final len = await task.part.length();
+          if (len >= 0 && len <= task.size) have = len;
+        }
+      } catch (_) {
         have = 0;
       }
       final nr = _rand(16);
@@ -428,20 +484,30 @@ class LanListener {
       tid = taskId;
       authed = true;
       _hooks.onStart?.call(taskId);
+
       final acc = _Hash();
+      await task.part.parent.create(recursive: true);
       if (have > 0) {
-        await for (final ch in task.part.openRead()) {
+        final currentLen = await task.part.exists() ? await task.part.length() : -1;
+        if (currentLen < have) {
+          throw const FileSystemException('part file shrank during handshake');
+        }
+        await for (final ch in task.part.openRead(0, have)) {
           acc.add(ch);
         }
       }
 
       final aead = await _Aead.derive(task.secret, ns, nr);
-      final sink = task.part.openWrite(
+      final raf = await task.part.open(
         mode: have > 0 ? FileMode.append : FileMode.write,
       );
       var got = have;
       var ended = false;
       try {
+        if (have > 0) {
+          await raf.truncate(have);
+          await raf.setPosition(have);
+        }
         while (!ended) {
           final len = ByteData.sublistView(
             await r.read(4, timeout: _frameTimeout),
@@ -451,30 +517,42 @@ class LanListener {
             await r.read(len, timeout: _frameTimeout),
           );
           if (type == 1) {
+            if (payload.isNotEmpty) {
+              throw const FormatException('non-empty end frame');
+            }
             ended = true;
-          } else {
-            sink.add(payload);
-            acc.add(payload);
-            got += payload.length;
-            if (got > task.size) throw const FormatException('too many bytes');
+          } else if (type == 0) {
+            if (payload.length > task.size - got) {
+              throw const FormatException('too many bytes');
+            }
+            if (payload.isNotEmpty) {
+              await raf.writeFrom(payload);
+              acc.add(payload);
+              got += payload.length;
+            }
             _hooks.onProgress?.call(taskId, got);
+          } else {
+            throw FormatException('unknown frame type $type');
           }
         }
       } finally {
-        await sink.close();
+        await raf.close();
       }
       final ok = got == task.size && acc.hex() == task.sha256;
       if (!ok) {
         try {
           await task.part.delete();
         } catch (_) {}
-        sock.add([0]);
+        sock.add(const [0]);
+        try {
+          await sock.flush().timeout(const Duration(seconds: 5));
+        } catch (_) {}
         _hooks.onFailed?.call(taskId, corrupt: true);
         return;
       }
       final saved = await _hooks.onVerified(taskId, task.part);
       sock.add([saved ? 1 : 0]);
-      await sock.flush();
+      await sock.flush().timeout(const Duration(seconds: 5));
       if (!saved) _hooks.onFailed?.call(taskId, corrupt: false);
     } catch (e) {
       lanLog?.call('recv: ${e.runtimeType}');
@@ -483,6 +561,7 @@ class LanListener {
       }
     } finally {
       if (tid != null) _active.remove(tid);
+      _sockets.remove(sock);
       await r.cancel();
       sock.destroy();
     }

@@ -5,6 +5,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:cryptography/cryptography.dart' as crypto_pkg;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:linkory_app/core/lan/lan.dart';
 
@@ -67,6 +68,34 @@ void main() {
       await File('${tmp.path}/out.bin').readAsBytes(),
       await src.readAsBytes(),
     );
+  });
+
+  test('receiver creates a missing save directory before writing .part', () async {
+    final (src, sum) = await makeFile(16384);
+    final secret = secretOf(4);
+    final nestedDir = Directory('${tmp.path}/first-run/Downloads/Linkory');
+    expect(nestedDir.existsSync(), isFalse);
+    final inc = LanIncoming(
+      taskId: tid,
+      secret: secret,
+      size: src.lengthSync(),
+      sha256: sum,
+      part: File('${nestedDir.path}/.$tid.lan.part'),
+    );
+    final log = <String>[];
+    final l = await LanListener.bind(hooks(inc, log: log));
+    addTearDown(l.close);
+    final out = await lanSend(
+      addrs: ['127.0.0.1'],
+      port: l.port,
+      taskId: tid,
+      secret: secret,
+      file: src,
+    );
+    expect(out, LanSendOutcome.ok);
+    expect(log, ['start', 'verified']);
+    expect(nestedDir.existsSync(), isTrue);
+    expect(await File('${tmp.path}/out.bin').readAsBytes(), await src.readAsBytes());
   });
 
   test('wrong secret is rejected before any data flows', () async {
@@ -221,6 +250,155 @@ void main() {
     expect(out, LanSendOutcome.ok);
   });
 
+  test('unauthenticated peer cannot delete an oversized .part file', () async {
+    final (_, sum) = await makeFile(100);
+    final part = File('${tmp.path}/.part');
+    await part.writeAsBytes(List.filled(200, 0xaa));
+    final inc = LanIncoming(
+      taskId: tid,
+      secret: secretOf(3),
+      size: 100,
+      sha256: sum,
+      part: part,
+    );
+    final l = await LanListener.bind(hooks(inc));
+    addTearDown(l.close);
+
+    final sock = await Socket.connect('127.0.0.1', l.port);
+    addTearDown(sock.destroy);
+    sock.add([0x4c, 0x4e, 0x4b, 0x31, ...uuidBytes(tid), ...List.filled(16, 1)]);
+    await sock.flush();
+    // Wait for receiver challenge, then reply with invalid proof.
+    final got = Completer<void>();
+    var n = 0;
+    final sub = sock.listen((d) {
+      n += d.length;
+      if (n >= 56 && !got.isCompleted) got.complete();
+    });
+    addTearDown(sub.cancel);
+    await got.future.timeout(const Duration(seconds: 5));
+    sock.add(List.filled(32, 0));
+    await sock.flush();
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+
+    expect(part.existsSync(), isTrue);
+    expect(part.lengthSync(), 200);
+  });
+
+  test('receiver rejects unknown frame type and non-empty END frame', () async {
+    Future<List<String>> sendRawFrame(int type, List<int> payload) async {
+      final (src, sum) = await makeFile(8);
+      final data = await src.readAsBytes();
+      final secret = secretOf(7);
+      final log = <String>[];
+      final inc = LanIncoming(
+        taskId: tid,
+        secret: secret,
+        size: data.length,
+        sha256: sum,
+        part: File('${tmp.path}/.raw_$type.part'),
+      );
+      final l = await LanListener.bind(hooks(inc, log: log));
+      addTearDown(l.close);
+
+      final sock = await Socket.connect('127.0.0.1', l.port);
+      addTearDown(sock.destroy);
+      final ns = Uint8List.fromList(List.filled(16, 2));
+      final id = uuidBytes(tid);
+      sock.add([0x4c, 0x4e, 0x4b, 0x31, ...id, ...ns]);
+      await sock.flush();
+
+      final buf = BytesBuilder();
+      final headReady = Completer<Uint8List>();
+      final closed = Completer<void>();
+      final sub = sock.listen(
+        (d) {
+          buf.add(d);
+          if (buf.length >= 56 && !headReady.isCompleted) {
+            headReady.complete(buf.toBytes());
+          }
+        },
+        onDone: () {
+          if (!closed.isCompleted) closed.complete();
+        },
+        onError: (_) {
+          if (!closed.isCompleted) closed.complete();
+        },
+      );
+      addTearDown(sub.cancel);
+      final head = await headReady.future.timeout(const Duration(seconds: 5));
+      final nr = head.sublist(0, 16);
+      final offset = head.sublist(16, 24);
+      final proofS = Hmac(sha256, secret)
+          .convert([...utf8.encode('S'), ...id, ...ns, ...nr, ...offset])
+          .bytes;
+      sock.add(proofS);
+
+      final key = await crypto_pkg.Hkdf(
+        hmac: crypto_pkg.Hmac.sha256(),
+        outputLength: 32,
+      ).deriveKey(
+        secretKey: crypto_pkg.SecretKey(secret),
+        nonce: [...ns, ...nr],
+        info: utf8.encode('linkory-lan-v1'),
+      );
+      final alg = crypto_pkg.Chacha20.poly1305Aead();
+      var counter = 0;
+      Future<void> writeFrame(int t, List<int> p) async {
+        final nonce = Uint8List(12);
+        ByteData.sublistView(nonce).setUint64(4, counter++);
+        final box = await alg.encrypt([t, ...p], secretKey: key, nonce: nonce);
+        final frame = [...box.cipherText, ...box.mac.bytes];
+        final hdr = (ByteData(4)..setUint32(0, frame.length)).buffer.asUint8List();
+        sock.add([...hdr, ...frame]);
+      }
+
+      if (type == 1) {
+        await writeFrame(0, data);
+      }
+      await writeFrame(type, payload);
+      await sock.flush();
+      await closed.future.timeout(const Duration(seconds: 5));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      return log;
+    }
+
+    expect(await sendRawFrame(2, [1, 2, 3]), ['start', 'interrupted']);
+    expect(await sendRawFrame(1, [9]), ['start', 'interrupted']);
+  });
+
+  test('LanListener.close terminates active in-flight sessions', () async {
+    final (_, sum) = await makeFile(100);
+    final inc = LanIncoming(
+      taskId: tid,
+      secret: secretOf(3),
+      size: 100,
+      sha256: sum,
+      part: File('${tmp.path}/.part'),
+    );
+    final l = await LanListener.bind(hooks(inc));
+    final sock = await Socket.connect('127.0.0.1', l.port);
+    addTearDown(sock.destroy);
+    final closed = Completer<void>();
+    final sub = sock.listen(
+      (_) {},
+      onDone: () {
+        if (!closed.isCompleted) closed.complete();
+      },
+      onError: (_) {
+        if (!closed.isCompleted) closed.complete();
+      },
+    );
+    addTearDown(sub.cancel);
+    // Keep socket idle mid-handshake, then close listener.
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    await l.close();
+    await expectLater(
+      closed.future.timeout(const Duration(seconds: 2)),
+      completes,
+    );
+  });
+
   // Interoperability with the Rust reference implementation (linkory-core). Build it first:
   //   cd linkory-core && cargo build --release
   final rustBin =
@@ -274,6 +452,55 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 50));
       expect(lines, contains('VERIFIED'));
       expect(await File(part).readAsBytes(), await src.readAsBytes());
+    }, skip: hasRust ? false : 'build linkory-core first');
+
+    test('Dart sender -> Rust receiver resumes from existing prefix', () async {
+      final (src, sum) = await makeFile(2 * 1024 * 1024 + 9);
+      final secret = secretOf(15);
+      final part = '${tmp.path}/rust_resume.part';
+      final srcBytes = await src.readAsBytes();
+      await File(part).writeAsBytes(srcBytes.sublist(0, 600000));
+      final p = await Process.start(rustBin, [
+        'recv',
+        '--listen',
+        '0',
+        '--task',
+        tid,
+        '--secret',
+        hex(secret),
+        '--size',
+        '${srcBytes.length}',
+        '--sha256',
+        sum,
+        '--part',
+        part,
+      ]);
+      final lines = <String>[];
+      final portReady = Completer<int>();
+      p.stdout.transform(utf8.decoder).transform(const LineSplitter()).listen((
+        l,
+      ) {
+        lines.add(l);
+        if (l.startsWith('PORT ') && !portReady.isCompleted) {
+          portReady.complete(int.parse(l.split(' ')[1]));
+        }
+      });
+      final port = await portReady.future.timeout(const Duration(seconds: 10));
+      var firstProgress = -1;
+      final out = await lanSend(
+        addrs: ['127.0.0.1'],
+        port: port,
+        taskId: tid,
+        secret: secret,
+        file: src,
+        onProgress: (b) => firstProgress = firstProgress < 0 ? b : firstProgress,
+      );
+      expect(out, LanSendOutcome.ok);
+      expect(firstProgress, 600000);
+      expect(await p.exitCode, 0);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(lines, contains('VERIFIED'));
+      expect(await File(part).readAsBytes(), srcBytes);
     }, skip: hasRust ? false : 'build linkory-core first');
 
     test('Rust sender -> Dart receiver', () async {
