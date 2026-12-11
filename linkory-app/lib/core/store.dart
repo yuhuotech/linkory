@@ -5,6 +5,7 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import 'api.dart';
 import 'lan/lan.dart';
@@ -25,6 +26,8 @@ const _lanReportEvery = Duration(seconds: 60); // re-report the LAN endpoint: th
 const _alertCoalesce = Duration(milliseconds: 600); // bursts of messages become one notification
 const _ackTimeout = Duration(seconds: 15); // a sent message with no server ack is marked failed
 const _lanRetryDelay = Duration(seconds: 1); // between direct-connect attempts
+const _autoAcceptRetries = 2; // transient failures when auto-accepting an incoming offer
+const _autoAcceptRetryDelay = Duration(seconds: 1);
 
 /// Something that can be stopped: a running upload or download.
 class _Handle {
@@ -181,9 +184,11 @@ class AppStore extends Notifier<AppState> {
   @override
   AppState build() {
     ref.onDispose(() {
+      _disposed = true;
+      _epoch++;
       _evSub?.cancel();
       _stSub?.cancel();
-      _clearAlerts(); // a pending alert must not touch `ref` after disposal
+      _cleanupResources();
     });
     final p = ref.read(prefsProvider);
     _savedPaths = _loadMap(p.getString('saved_paths'));
@@ -244,29 +249,34 @@ class AppStore extends Notifier<AppState> {
   }
 
   Future<void> start() async {
+    final epoch = _epoch;
     lanLog = (m) => Log.info('lan', m);
     _evSub ??= _rt.events.listen(_onEvent);
     _stSub ??= _rt.stateStream.listen((s) {
+      if (_disposed) return;
       state = state.copyWith(link: s);
       Log.info('ws', s.name);
       if (s == LinkState.connected) {
         refreshAll();
-        unawaited(_reportLan());
+        unawaited(_reportLan(force: true)); // the server creates a fresh WS session with no LAN endpoint
       }
     });
     _rt.start();
     unawaited(ref.read(systemNotifierProvider).setUnread(state.totalUnread));
     await refreshAll();
+    if (_disposed || epoch != _epoch) return;
     unawaited(_reportVersion());
     await _startLan();
   }
 
   /// After an update the server still lists the version this device first signed up with: tell it the current one.
   Future<void> _reportVersion() async {
+    final epoch = _epoch;
     final me = state.devices.where((d) => d.current).firstOrNull;
     if (me == null || me.appVersion == appVersion) return;
     try {
       await _api.request('PATCH', '/devices/$_self', body: {'app_version': appVersion, 'os_version': osVersionString()});
+      if (_disposed || epoch != _epoch) return;
       await loadDevices();
     } catch (_) {}
   }
@@ -279,13 +289,23 @@ class AppStore extends Notifier<AppState> {
   final Set<String> _lanAccepted = {}; // tasks this device accepted: the only ones the listener serves
   final Set<String> _lanBusy = {}; // tasks with a live direct session
   final Set<String> _lanDone = {};
+  final Map<String, Timer> _fallbackTimers = {};
+  final Map<String, Timer> _ackTimers = {};
+  final Map<String, DateTime> _lastProgressEmit = {};
 
   Future<void> _startLan() async {
-    if (_lan != null || kIsWeb || state.transferMode == 'relay') return;
+    if (_lan != null || kIsWeb || state.transferMode == 'relay' || _disposed) return;
+    final epoch = _epoch;
     try {
-      _lan = await LanListener.bind(_lanHooks());
+      final listener = await LanListener.bind(_lanHooks());
+      if (_disposed || epoch != _epoch || state.transferMode == 'relay' || _lan != null) {
+        unawaited(listener.close());
+        return;
+      }
+      _lan = listener;
       Log.info('lan', 'listening on ${_lan!.port}');
       await _reportLan();
+      if (_disposed || epoch != _epoch) return;
       _lanTimer?.cancel();
       _lanTimer = Timer.periodic(_lanReportEvery, (_) => _reportLan()); // network changes
     } catch (e) {
@@ -295,9 +315,9 @@ class AppStore extends Notifier<AppState> {
 
   Future<void> _reportLan({bool force = false}) async {
     final l = _lan;
-    if (l == null || state.link != LinkState.connected) return;
+    if (l == null || _disposed || state.link != LinkState.connected) return;
     final addrs = await localLanAddresses();
-    if (addrs.isEmpty) return;
+    if (addrs.isEmpty || _disposed || _lan != l) return;
     final key = '${addrs.join(',')}:${l.port}';
     if (!force && key == _lastReport) return;
     if (_rt.send('lan.report', {'addrs': addrs, 'port': l.port})) _lastReport = key;
@@ -305,18 +325,25 @@ class AppStore extends Notifier<AppState> {
 
   LanHooks _lanHooks() => LanHooks(
         lookup: (id) {
+          if (!isSafeTaskId(id)) return null;
           final t = _transfer(id);
           if (t == null || t.receiver != _self || t.lanSecret.isEmpty || !_lanAccepted.contains(id)) return null;
-          if (t.status != 'ACCEPTED' && t.status != 'TRANSFERRING') return null;
-          return LanIncoming(
-              taskId: id,
-              secret: hexToBytes(t.lanSecret),
-              size: t.size,
-              sha256: t.sha256,
-              part: File('${state.saveDir}${Platform.pathSeparator}.$id.lan.part'));
+          // Allow WAITING_ACCEPT while POST /accept is still in flight and _lanAccepted already approved it.
+          if (t.status != 'WAITING_ACCEPT' && t.status != 'ACCEPTED' && t.status != 'TRANSFERRING') return null;
+          try {
+            return LanIncoming(
+                taskId: id,
+                secret: hexToBytes(t.lanSecret),
+                size: t.size,
+                sha256: t.sha256,
+                part: File('${state.saveDir}${Platform.pathSeparator}.$id.lan.part'));
+          } catch (_) {
+            return null;
+          }
         },
         onStart: (id) {
           _lanBusy.add(id);
+          _fallbackTimers.remove(id)?.cancel();
           _active.remove(id)?.close(); // the sender will not use the relay while the direct path works
           _transfer(id)?.mode = 'lan';
           unawaited(_api.request('POST', '/transfers/$id/lan/start').then((_) {}, onError: (_) {}));
@@ -331,28 +358,35 @@ class AppStore extends Notifier<AppState> {
             await part.rename(target.path);
             _savedPaths[id] = target.path;
             t.savedPath = target.path;
-            _lanDone.add(id);
+            _lanDone.add(id); // file is verified & saved; never re-download a duplicate copy via relay
             unawaited(_persist());
-            await _api.request('POST', '/transfers/$id/complete', body: {'via': 'lan'});
-            return true;
           } catch (e) {
-            Log.warn('lan', 'finalize failed: ${e.runtimeType}');
+            Log.warn('lan', 'finalize rename failed: ${e.runtimeType}');
             return false;
           }
+          final ok = await _completeWithRetry(id, lan: true);
+          if (!ok) Log.warn('lan', 'complete report deferred until reconnect for $id');
+          return ok;
         },
         onFailed: (id, {required corrupt}) {
           _lanBusy.remove(id);
           final t = _transfer(id);
-          if (t == null || !t.active || _lanDone.contains(id)) return;
+          if (_disposed || t == null || !t.active || _lanDone.contains(id)) return;
           Log.warn('lan', 'direct session ended (corrupt=$corrupt)');
           if (state.transferMode == 'lan') {
             unawaited(_fail(t, 'direct transfer failed'));
             return;
           }
           // Give the sender a moment to reconnect and resume; otherwise pull through the relay.
-          Future.delayed(Duration(seconds: corrupt ? 0 : 5), () {
+          final epoch = _epoch;
+          _fallbackTimers.remove(id)?.cancel();
+          _fallbackTimers[id] = Timer(Duration(seconds: corrupt ? 0 : 5), () {
+            _fallbackTimers.remove(id);
+            if (_disposed || epoch != _epoch || state.transferMode == 'lan') return;
             final cur = _transfer(id);
-            if (cur != null && cur.active && !_lanBusy.contains(id) && !_active.containsKey(id)) unawaited(_download(cur));
+            if (cur != null && cur.active && !_lanBusy.contains(id) && !_lanDone.contains(id) && !_active.containsKey(id)) {
+              unawaited(_download(cur));
+            }
           });
         },
       );
@@ -360,6 +394,11 @@ class AppStore extends Notifier<AppState> {
   Future<void> setAutoAccept(bool on) async {
     await ref.read(prefsProvider).setBool('auto_accept', on);
     state = state.copyWith(autoAccept: on);
+    if (on && !kIsWeb) {
+      for (final t in state.transfers) {
+        if (t.status == 'WAITING_ACCEPT' && t.receiver == _self) unawaited(_autoAccept(t));
+      }
+    }
   }
 
   Future<void> setTransferMode(String mode) async {
@@ -367,6 +406,7 @@ class AppStore extends Notifier<AppState> {
     state = state.copyWith(transferMode: mode);
     if (mode == 'relay') {
       _lanTimer?.cancel();
+      _lanTimer = null;
       await _lan?.close();
       _lan = null;
       _lastReport = '';
@@ -375,12 +415,45 @@ class AppStore extends Notifier<AppState> {
     }
   }
 
-  void stop() {
-    _rt.stop();
+  void _cleanupResources() {
     _lanTimer?.cancel();
+    _lanTimer = null;
     unawaited(_lan?.close());
     _lan = null;
+    _lastReport = '';
+    for (final h in _active.values) {
+      h.close();
+    }
+    _active.clear();
+    for (final t in _fallbackTimers.values) {
+      t.cancel();
+    }
+    _fallbackTimers.clear();
+    for (final t in _ackTimers.values) {
+      t.cancel();
+    }
+    _ackTimers.clear();
+    for (final wt in _webTargets.values) {
+      unawaited(wt.abort());
+    }
+    _webTargets.clear();
+    _sample.clear();
+    _lastProgressEmit.clear();
     _clearAlerts();
+  }
+
+  void stop() {
+    _epoch++;
+    _rt.stop();
+    _cleanupResources();
+    _webFiles.clear();
+    _accepting.clear();
+    _autoAccepting.clear();
+    _sending.clear();
+    _lanAccepted.clear();
+    _lanBusy.clear();
+    _lanDone.clear();
+    _offeredAlerted.clear();
     state = AppState(
       saveDir: state.saveDir,
       transferMode: state.transferMode,
@@ -393,26 +466,60 @@ class AppStore extends Notifier<AppState> {
   }
 
   Future<void> refreshAll() async {
+    final epoch = _epoch;
     try {
       await Future.wait([loadDevices(), loadTransfers()]);
+      if (_disposed || epoch != _epoch) return;
       state = state.copyWith(error: null);
     } on ApiException catch (e) {
+      if (_disposed || epoch != _epoch) return;
       state = state.copyWith(error: e.message);
     }
   }
 
   Future<void> loadDevices() async {
+    final epoch = _epoch;
     final j = await _api.request('GET', '/devices');
+    if (_disposed || epoch != _epoch) return;
     state = state.copyWith(devices: (j['devices'] as List).map((e) => Device.fromJson(e)).toList());
   }
 
   Future<void> loadTransfers() async {
+    final epoch = _epoch;
     final j = await _api.request('GET', '/transfers', query: {'limit': '100'});
-    final list = (j['transfers'] as List).map((e) => Transfer.fromJson(e)).where((t) => !_hiddenTasks.contains(t.id)).toList();
-    for (final t in list) {
-      t.savedPath = _savedPaths[t.id];
+    if (_disposed || epoch != _epoch) return;
+    final prevById = {for (final x in state.transfers) x.id: x};
+    final list = <Transfer>[];
+    for (final raw in j['transfers'] as List) {
+      var t = Transfer.fromJson(raw);
+      if (_hiddenTasks.contains(t.id)) continue;
+      final prev = prevById[t.id];
+      if (prev != null && _transferRank(t.status) < _transferRank(prev.status)) {
+        t = prev;
+      } else {
+        t.bytes = prev?.bytes ?? 0;
+        t.savedPath = prev?.savedPath ?? _savedPaths[t.id];
+        t.startedAt = prev?.startedAt;
+        t.speed = prev?.speed ?? 0;
+        if (!t.active) {
+          t.finishedAt = prev?.finishedAt;
+          _sample.remove(t.id);
+          _lastProgressEmit.remove(t.id);
+          t.speed = 0;
+          if (t.status == 'COMPLETED') {
+            t.bytes = t.size;
+            _webFiles.remove(t.id);
+          }
+          _active.remove(t.id)?.close();
+          _clearTaskFlags(t.id);
+        }
+      }
+      list.add(t);
     }
     state = state.copyWith(transfers: list);
+    for (final t in list) {
+      _reconcileTransfer(t);
+    }
   }
 
   void goHome() {
@@ -433,15 +540,29 @@ class AppStore extends Notifier<AppState> {
   }
 
   Future<void> loadHistory(String peer) async {
+    if (_api.tokens == null) return;
+    final epoch = _epoch;
     try {
       final j = await _api.request('GET', '/messages', query: {'peer_device_id': peer, 'limit': '100'});
+      if (_disposed || epoch != _epoch) return;
       final server = (j['messages'] as List).map((e) => ChatMessage.fromServer(e, _self)).toList().reversed.toList();
       server.removeWhere((m) => _hiddenMsgs.contains(m.clientId));
-      final known = server.map((m) => m.clientId).toSet();
-      final pending = (state.messages[peer] ?? [])
-          .where((m) => (m.status == MsgStatus.sending || m.status == MsgStatus.failed) && !known.contains(m.clientId));
-      _setMsgs(peer, [...server, ...pending]);
+      final byId = <String, ChatMessage>{for (final m in server) m.clientId: m};
+      final extra = <ChatMessage>[];
+      for (final local in state.messages[peer] ?? const <ChatMessage>[]) {
+        if (_hiddenMsgs.contains(local.clientId)) continue;
+        final fromServer = byId[local.clientId];
+        if (fromServer != null) {
+          if (local.status == MsgStatus.delivered && fromServer.status != MsgStatus.delivered) {
+            fromServer.status = MsgStatus.delivered;
+          }
+        } else {
+          extra.add(local);
+        }
+      }
+      _setMsgs(peer, [...server, ...extra]);
     } on ApiException catch (e) {
+      if (_disposed || epoch != _epoch) return;
       state = state.copyWith(error: e.message);
     }
   }
@@ -499,7 +620,13 @@ class AppStore extends Notifier<AppState> {
   /// Open a conversation from a notification or banner.
   Future<void> openConversation(String peerId) async {
     ref.read(toastProvider.notifier).dismiss();
-    if (state.device(peerId) == null) await loadDevices();
+    if (state.device(peerId) == null) {
+      if (ref.read(sessionProvider).status != AuthStatus.loggedIn) return;
+      try {
+        await loadDevices();
+      } catch (_) {}
+      if (_disposed || state.device(peerId) == null) return;
+    }
     await selectPeer(peerId);
   }
 
@@ -576,7 +703,11 @@ class AppStore extends Notifier<AppState> {
       return;
     }
     // No ack in time → failed; the user can retry safely.
-    Future.delayed(_ackTimeout, () {
+    final epoch = _epoch;
+    _ackTimers.remove(m.clientId)?.cancel();
+    _ackTimers[m.clientId] = Timer(_ackTimeout, () {
+      _ackTimers.remove(m.clientId);
+      if (_disposed || epoch != _epoch) return;
       final cur = state.messages[m.peerId]?.where((x) => x.clientId == m.clientId).firstOrNull;
       if (cur != null && cur.status == MsgStatus.sending) {
         cur.status = MsgStatus.failed;
@@ -592,12 +723,13 @@ class AppStore extends Notifier<AppState> {
         state = state.copyWith(online: {...(d['online_device_ids'] as List? ?? []).cast<String>()});
       case 'device.online':
         state = state.copyWith(online: {...state.online, d['device_id'] as String});
-        if (state.device(d['device_id']) == null) loadDevices();
+        if (state.device(d['device_id']) == null) unawaited(loadDevices().then((_) {}, onError: (_) {}));
       case 'device.offline':
         state = state.copyWith(online: {...state.online}..remove(d['device_id']));
       case 'message.ack':
         final m = _find(d['client_msg_id']);
         if (m != null) {
+          _ackTimers.remove(m.clientId)?.cancel();
           m.id = d['message_id'];
           if (m.status != MsgStatus.delivered) {
             m.status = d['status'] == 'delivered' ? MsgStatus.delivered : MsgStatus.serverReceived;
@@ -607,6 +739,7 @@ class AppStore extends Notifier<AppState> {
       case 'message.delivered':
         final m = _find(d['client_msg_id']);
         if (m != null) {
+          _ackTimers.remove(m.clientId)?.cancel();
           m.status = MsgStatus.delivered;
           _upsert(m);
         }
@@ -626,6 +759,7 @@ class AppStore extends Notifier<AppState> {
   }
 
   Future<void> deleteMessage(ChatMessage m) async {
+    _ackTimers.remove(m.clientId)?.cancel();
     _hiddenMsgs.add(m.clientId);
     _setMsgs(m.peerId, [...?state.messages[m.peerId]]..removeWhere((x) => x.clientId == m.clientId));
     await _persist();
@@ -633,6 +767,7 @@ class AppStore extends Notifier<AppState> {
 
   Future<void> clearConversation(String peer) async {
     for (final m in state.messages[peer] ?? const <ChatMessage>[]) {
+      _ackTimers.remove(m.clientId)?.cancel();
       _hiddenMsgs.add(m.clientId);
     }
     _setMsgs(peer, []);
@@ -657,22 +792,30 @@ class AppStore extends Notifier<AppState> {
   final Map<String, (DateTime, int)> _sample = {}; // speed sampling per task
 
   Future<void> sendFile(String peer, String path) async {
-    final f = File(path);
-    final size = await f.length();
-    final sum = await sha256Hex(f.openRead());
+    final int size;
+    final String sum;
+    try {
+      final f = File(path);
+      size = await f.length();
+      sum = await sha256Hex(f.openRead());
+    } on FileSystemException {
+      state = state.copyWith(error: '无法读取所选文件');
+      return;
+    }
     final name = path.split(Platform.pathSeparator).last;
     final t = await _createTask(peer, name, size, sum);
     if (t == null) return;
     _localPaths[t.id] = path;
     unawaited(_persist());
+    // If the receiver auto-accepted before POST /transfers returned, start sending now that the path is known.
+    final cur = _transfer(t.id);
+    if (cur != null && cur.status == 'ACCEPTED') unawaited(_startSend(cur));
   }
 
   Future<Transfer?> _createTask(String peer, String name, int size, String sum) async {
     try {
       final j = await _api.request('POST', '/transfers', body: {'to_device_id': peer, 'file_name': name, 'size': size, 'sha256': sum});
-      final t = Transfer.fromJson(j);
-      _addTransfer(t);
-      return t;
+      return _addTransfer(Transfer.fromJson(j));
     } on ApiException catch (e) {
       Log.warn('transfer', 'create failed ${e.code}');
       state = state.copyWith(error: e.code == 'receiver_offline' ? '目标设备不在线，暂不支持离线文件' : e.message);
@@ -685,7 +828,10 @@ class AppStore extends Notifier<AppState> {
   Future<void> sendBrowserFile(String peer, BrowserFile f) async {
     final sum = await sha256Hex(browserReadChunks(f));
     final t = await _createTask(peer, f.name, f.size, sum);
-    if (t != null) _webFiles[t.id] = f;
+    if (t == null) return;
+    _webFiles[t.id] = f;
+    final cur = _transfer(t.id);
+    if (cur != null && cur.status == 'ACCEPTED') unawaited(_startSend(cur));
   }
 
   Future<void> sendBrowserFiles(String peer, Iterable<BrowserFile> files) async {
@@ -719,7 +865,10 @@ class AppStore extends Notifier<AppState> {
   /// PRD 4.9: clearing records never deletes saved files.
   Future<void> clearFinishedTransfers() async {
     final done = state.transfers.where((t) => !t.active).toList();
-    _hiddenTasks.addAll(done.map((t) => t.id));
+    for (final t in done) {
+      _hiddenTasks.add(t.id);
+      _webFiles.remove(t.id);
+    }
     state = state.copyWith(transfers: state.transfers.where((t) => t.active).toList());
     await _persist();
   }
@@ -727,6 +876,7 @@ class AppStore extends Notifier<AppState> {
   Future<void> removeTransferRecord(Transfer t) async {
     if (t.active) return;
     _hiddenTasks.add(t.id);
+    _webFiles.remove(t.id);
     state = state.copyWith(transfers: state.transfers.where((x) => x.id != t.id).toList());
     await _persist();
   }
@@ -750,14 +900,18 @@ class AppStore extends Notifier<AppState> {
     final path = await _existing(t);
     if (path == null) return;
     try {
-      if (Platform.isMacOS) {
-        await Process.run('open', [path]);
-      } else if (Platform.isWindows) {
-        await Process.run('cmd', ['/c', 'start', '', path]);
+      if (Platform.isWindows) {
+        // Use ShellExecute via Uri.file rather than cmd /c start to prevent shell metacharacter injection.
+        final ok = await launchUrl(Uri.file(path), mode: LaunchMode.externalApplication);
+        if (!ok) state = state.copyWith(error: '无法打开文件');
+      } else if (Platform.isMacOS) {
+        final r = await Process.run('open', [path]);
+        if (r.exitCode != 0) state = state.copyWith(error: '无法打开文件');
       } else {
-        await Process.run('xdg-open', [path]);
+        final r = await Process.run('xdg-open', [path]);
+        if (r.exitCode != 0) state = state.copyWith(error: '无法打开文件');
       }
-    } catch (e) {
+    } catch (_) {
       state = state.copyWith(error: '无法打开文件');
     }
   }
@@ -782,18 +936,66 @@ class AppStore extends Notifier<AppState> {
     } catch (_) {}
   }
 
-  void _addTransfer(Transfer t) => state = state.copyWith(transfers: [t, ...state.transfers.where((x) => x.id != t.id)]);
+  static int _transferRank(String status) => switch (status) {
+        'CREATED' => 0,
+        'WAITING_ACCEPT' => 1,
+        'ACCEPTED' => 2,
+        'TRANSFERRING' => 3,
+        'VERIFYING' => 4,
+        _ => 5, // COMPLETED / REJECTED / CANCELLED / FAILED / EXPIRED
+      };
+
+  void _clearTaskFlags(String id) {
+    _accepting.remove(id);
+    _autoAccepting.remove(id);
+    _lanAccepted.remove(id);
+    _lanBusy.remove(id);
+    _lanDone.remove(id);
+    _offeredAlerted.remove(id);
+    _fallbackTimers.remove(id)?.cancel();
+    _lastProgressEmit.remove(id);
+  }
+
+  Transfer _addTransfer(Transfer t) {
+    final prev = _transfer(t.id);
+    // Never let an older HTTP response (e.g. POST /transfers returning WAITING_ACCEPT) overwrite a newer WS state.
+    if (prev != null && _transferRank(t.status) < _transferRank(prev.status)) return prev;
+    t.bytes = prev?.bytes ?? 0;
+    t.savedPath = prev?.savedPath ?? _savedPaths[t.id];
+    t.startedAt = prev?.startedAt;
+    t.speed = prev?.speed ?? 0;
+    if (!t.active) {
+      t.finishedAt = prev?.finishedAt ?? DateTime.now();
+      _sample.remove(t.id);
+      t.speed = 0;
+      if (t.status == 'COMPLETED') {
+        t.bytes = t.size;
+        _webFiles.remove(t.id);
+      }
+      _clearTaskFlags(t.id);
+    }
+    final next = [...state.transfers];
+    final i = next.indexWhere((x) => x.id == t.id);
+    if (i >= 0) {
+      next[i] = t;
+    } else {
+      next.insert(0, t);
+    }
+    state = state.copyWith(transfers: next);
+    return t;
+  }
 
   Transfer? _transfer(String id) => state.transfers.where((t) => t.id == id).firstOrNull;
 
-  /// Shared by relay progress events and direct-session progress.
+  /// Shared by relay progress events and direct-session progress; throttled to avoid rebuild storms.
   void _applyProgress(String id, int b) {
     final t = _transfer(id);
     if (t == null) return;
     final now = DateTime.now();
     final last = _sample[id];
     t.startedAt ??= now;
-    if (t.status == 'ACCEPTED') t.status = 'TRANSFERRING';
+    final becameTransferring = t.status == 'ACCEPTED';
+    if (becameTransferring) t.status = 'TRANSFERRING';
     if (last != null) {
       final dt = now.difference(last.$1).inMilliseconds / 1000;
       if (dt > 0.2) {
@@ -805,7 +1007,15 @@ class AppStore extends Notifier<AppState> {
       _sample[id] = (now, b);
     }
     t.bytes = b;
-    state = state.copyWith(transfers: [...state.transfers]);
+    final lastEmit = _lastProgressEmit[id];
+    if (becameTransferring ||
+        b == 0 ||
+        b >= t.size ||
+        lastEmit == null ||
+        now.difference(lastEmit).inMilliseconds >= 100) {
+      _lastProgressEmit[id] = now;
+      state = state.copyWith(transfers: [...state.transfers]);
+    }
   }
 
   void _onTransferEvent(WsEvent e) {
@@ -815,40 +1025,103 @@ class AppStore extends Notifier<AppState> {
       return;
     }
     if (d['id'] == null) return;
-    final t = Transfer.fromJson(d);
-    final prev = _transfer(t.id);
-    t.bytes = prev?.bytes ?? 0;
-    t.savedPath = prev?.savedPath ?? _savedPaths[t.id];
-    t.startedAt = prev?.startedAt;
-    t.speed = prev?.speed ?? 0;
-    if (!t.active) {
-      t.finishedAt = prev?.finishedAt ?? DateTime.now();
-      _sample.remove(t.id);
-      t.speed = 0;
-      if (t.status == 'COMPLETED') t.bytes = t.size;
-    }
-    _addTransfer(t);
-    if (e.type == 'transfer.offer' && t.receiver == _self && !_hiddenTasks.contains(t.id)) {
+    final prev = _transfer(d['id'] as String);
+    final t = _addTransfer(Transfer.fromJson(d));
+    if (e.type == 'transfer.offer' && t.receiver == _self && !_hiddenTasks.contains(t.id) && t.status == 'WAITING_ACCEPT') {
       // A browser can only save a file the user has just agreed to (the save dialog needs their click).
       if (state.autoAccept && !kIsWeb) {
         // Received on its own; the conversation is told when the file has arrived.
-        unawaited(accept(t).catchError((Object err) {
-          Log.warn('transfer', 'auto-accept failed: ${err.runtimeType}');
-        }));
-      } else {
+        unawaited(_autoAccept(t));
+      } else if (_offeredAlerted.add(t.id)) {
         _incoming(t.sender, '想发送文件：${t.fileName}（${fmtBytes(t.size)}）', file: true);
       }
     }
     if (e.type == 'transfer.complete' && t.receiver == _self && prev?.status != 'COMPLETED' && !_hiddenTasks.contains(t.id) && state.autoAccept) {
       _incoming(t.sender, '[文件] ${t.fileName}', file: true);
     }
-    if (e.type == 'transfer.accept' && t.sender == _self) unawaited(_startSend(t));
+    if (e.type == 'transfer.accept' && t.sender == _self && t.status == 'ACCEPTED') unawaited(_startSend(t));
     if (!t.active) _active.remove(t.id)?.close();
   }
 
+  /// Recovers transfers whose WebSocket event (transfer.offer / transfer.accept) was missed during a
+  /// disconnect or half-open connection, once loadTransfers() pulls the authoritative server state.
+  void _reconcileTransfer(Transfer t) {
+    if (_hiddenTasks.contains(t.id)) return;
+    if (t.status == 'WAITING_ACCEPT' && t.receiver == _self) {
+      if (state.autoAccept && !kIsWeb) {
+        unawaited(_autoAccept(t));
+      } else if (_offeredAlerted.add(t.id)) {
+        _incoming(t.sender, '想发送文件：${t.fileName}（${fmtBytes(t.size)}）', file: true);
+      }
+      return;
+    }
+    if (t.status == 'ACCEPTED') {
+      if (t.receiver == _self && !kIsWeb) {
+        _lanAccepted.add(t.id);
+        if (state.transferMode != 'lan' && !_lanBusy.contains(t.id) && !_lanDone.contains(t.id) && !_active.containsKey(t.id)) {
+          unawaited(_download(t));
+        }
+      } else if (t.sender == _self) {
+        unawaited(_startSend(t));
+      }
+      return;
+    }
+    if (t.status == 'VERIFYING' && t.receiver == _self && _savedPaths.containsKey(t.id)) {
+      unawaited(_completeWithRetry(t.id, lan: t.mode == 'lan'));
+    }
+  }
+
   final Set<String> _accepting = {};
+  final Set<String> _autoAccepting = {};
+  final Set<String> _sending = {};
+  final Set<String> _offeredAlerted = {};
+  int _epoch = 0;
+  bool _disposed = false;
+
+  Future<void> _autoAccept(Transfer t) async {
+    if (!state.autoAccept || kIsWeb || t.receiver != _self || _hiddenTasks.contains(t.id)) return;
+    if (_accepting.contains(t.id) || !_autoAccepting.add(t.id)) return;
+    final epoch = _epoch;
+    try {
+      for (var attempt = 0; attempt <= _autoAcceptRetries; attempt++) {
+        if (_disposed || epoch != _epoch || !state.autoAccept) return;
+        final cur = _transfer(t.id);
+        if (cur == null || cur.status != 'WAITING_ACCEPT') return;
+        try {
+          await _acceptCore(cur);
+          return;
+        } on ApiException catch (e) {
+          if (e.status >= 400 && e.status < 500) {
+            Log.warn('transfer', 'auto-accept stopped status=${e.status} code=${e.code}');
+            return;
+          }
+          Log.warn('transfer', 'auto-accept attempt ${attempt + 1} failed: ${e.code}');
+        } catch (e) {
+          Log.warn('transfer', 'auto-accept attempt ${attempt + 1} failed: ${e.runtimeType}');
+        }
+        if (attempt < _autoAcceptRetries) {
+          await Future<void>.delayed(_autoAcceptRetryDelay * (attempt + 1));
+        }
+      }
+      if (_disposed || epoch != _epoch) return;
+      final cur = _transfer(t.id);
+      if (cur != null && cur.status == 'WAITING_ACCEPT' && _offeredAlerted.add(cur.id)) {
+        _incoming(cur.sender, '想发送文件：${cur.fileName}（${fmtBytes(cur.size)}）', file: true);
+      }
+    } finally {
+      _autoAccepting.remove(t.id);
+    }
+  }
 
   Future<void> accept(Transfer t) async {
+    try {
+      await _acceptCore(t);
+    } on ApiException catch (e) {
+      if (!_disposed) state = state.copyWith(error: e.message);
+    }
+  }
+
+  Future<void> _acceptCore(Transfer t) async {
     if (!_accepting.add(t.id)) return; // already accepted (e.g. automatically)
     if (kIsWeb) {
       // Ask where to save first: the browser only allows the dialog right after the user's click.
@@ -866,8 +1139,10 @@ class AppStore extends Notifier<AppState> {
       }
     }
     _lanAccepted.add(t.id); // before the request: the sender may connect the moment it hears of the accept
+    Transfer accepted = t;
     try {
-      await _api.request('POST', '/transfers/${t.id}/accept');
+      final j = await _api.request('POST', '/transfers/${t.id}/accept');
+      if (j is Map<String, dynamic>) accepted = _addTransfer(Transfer.fromJson(j));
     } catch (_) {
       _lanAccepted.remove(t.id);
       _accepting.remove(t.id);
@@ -875,53 +1150,77 @@ class AppStore extends Notifier<AppState> {
       rethrow;
     }
     if (kIsWeb) {
-      unawaited(_downloadWeb(t));
+      unawaited(_downloadWeb(accepted));
       return;
     }
     // Pull through the relay right away; if the sender reaches us directly, that request is dropped.
-    if (state.transferMode != 'lan') unawaited(_download(t));
+    if (state.transferMode != 'lan') unawaited(_download(accepted));
   }
 
   /// Sender: same-network direct first (with resume), relay as the fallback (PRD 4.7).
   Future<void> _startSend(Transfer t) async {
-    if (_webFiles.containsKey(t.id)) return _uploadWeb(t); // a browser cannot open direct connections
-    final path = _localPaths[t.id];
-    if (path == null) return;
-    final mode = state.transferMode;
-    if (mode != 'relay' && t.lanSecret.isNotEmpty && t.lanAddrs.isNotEmpty && t.lanPort > 0) {
-      for (var attempt = 0; attempt < 3; attempt++) {
-        final out = await lanSend(
-          addrs: t.lanAddrs,
-          port: t.lanPort,
-          taskId: t.id,
-          secret: hexToBytes(t.lanSecret),
-          file: File(path),
-          onProgress: (b) => _applyProgress(t.id, b),
-          cancelled: () => !(_transfer(t.id)?.active ?? false),
-        );
-        if (out == LanSendOutcome.ok) {
-          Log.info('lan', 'sent directly');
-          return; // the receiver completes the task with the server
-        }
-        if (!(_transfer(t.id)?.active ?? false)) return; // cancelled meanwhile
-        if (out == LanSendOutcome.rejected || out == LanSendOutcome.unreachable) break;
-        await Future<void>.delayed(_lanRetryDelay);
+    if (_webFiles.containsKey(t.id)) {
+      if (!_sending.add(t.id)) return;
+      try {
+        await _uploadWeb(t);
+      } finally {
+        _sending.remove(t.id);
       }
-      if (mode == 'lan') {
-        state = state.copyWith(error: '局域网直连失败（当前设置为仅局域网）');
+      return;
+    }
+    final path = _localPaths[t.id];
+    if (path == null) return; // sendFile may still be awaiting POST /transfers; it triggers _startSend once stored
+    if (!_sending.add(t.id)) return;
+    try {
+      if (!await File(path).exists()) {
+        if (!_disposed) state = state.copyWith(error: '源文件已不存在，传输已取消');
         await cancel(t);
         return;
       }
-      Log.info('lan', 'direct path unavailable, using relay');
-    } else if (mode == 'lan') {
-      state = state.copyWith(error: '对方设备不在同一局域网，无法直连（当前设置为仅局域网）');
-      await cancel(t);
-      return;
+      final mode = state.transferMode;
+      if (mode != 'relay' && t.lanSecret.isNotEmpty && t.lanAddrs.isNotEmpty && t.lanPort > 0) {
+        for (var attempt = 0; attempt < 3; attempt++) {
+          final out = await lanSend(
+            addrs: t.lanAddrs,
+            port: t.lanPort,
+            taskId: t.id,
+            secret: hexToBytes(t.lanSecret),
+            file: File(path),
+            onProgress: (b) => _applyProgress(t.id, b),
+            cancelled: () => _disposed || !(_transfer(t.id)?.active ?? false),
+          );
+          if (out == LanSendOutcome.ok) {
+            Log.info('lan', 'sent directly');
+            return; // the receiver completes the task with the server
+          }
+          if (_disposed || !(_transfer(t.id)?.active ?? false)) return; // cancelled meanwhile
+          if (out == LanSendOutcome.rejected || out == LanSendOutcome.unreachable) break;
+          await Future<void>.delayed(_lanRetryDelay);
+        }
+        if (mode == 'lan') {
+          if (!_disposed) state = state.copyWith(error: '局域网直连失败（当前设置为仅局域网）');
+          await cancel(t);
+          return;
+        }
+        Log.info('lan', 'direct path unavailable, using relay');
+      } else if (mode == 'lan') {
+        if (!_disposed) state = state.copyWith(error: '对方设备不在同一局域网，无法直连（当前设置为仅局域网）');
+        await cancel(t);
+        return;
+      }
+      await _upload(t);
+    } finally {
+      _sending.remove(t.id);
     }
-    await _upload(t);
   }
 
-  Future<void> reject(Transfer t) => _api.request('POST', '/transfers/${t.id}/reject');
+  Future<void> reject(Transfer t) async {
+    try {
+      await _api.request('POST', '/transfers/${t.id}/reject');
+    } on ApiException catch (e) {
+      if (!_disposed) state = state.copyWith(error: e.message);
+    }
+  }
 
   Future<void> cancel(Transfer t) async {
     _active.remove(t.id)?.close();
@@ -932,15 +1231,20 @@ class AppStore extends Notifier<AppState> {
 
   Future<void> _upload(Transfer t) async {
     final path = _localPaths[t.id];
-    if (path == null) return;
+    if (path == null || _active.containsKey(t.id)) return;
     try {
-      await relayUpload(_api, t, path, (cancel) => _active[t.id] = _Handle(cancel));
+      final res = await relayUpload(_api, t, path, (cancel) => _active[t.id] = _Handle(cancel));
+      if (res == RelayUploadStatus.fileError) {
+        if (!_disposed) state = state.copyWith(error: '源文件无法读取，传输已取消');
+        await cancel(t);
+      }
     } finally {
       _active.remove(t.id);
     }
   }
 
   Future<void> _download(Transfer t) async {
+    if (!t.active || _lanBusy.contains(t.id) || _lanDone.contains(t.id) || _active.containsKey(t.id)) return;
     try {
       final r = await relayDownload(_api, t, Directory(state.saveDir), (cancel) => _active[t.id] = _Handle(cancel));
       if (r.status == DownloadStatus.saved) {
@@ -974,12 +1278,38 @@ class AppStore extends Notifier<AppState> {
     }
   }
 
+  Future<bool> _completeWithRetry(String id, {bool lan = false}) async {
+    final epoch = _epoch;
+    for (var attempt = 0; attempt < 3; attempt++) {
+      if (_disposed || epoch != _epoch) return false;
+      try {
+        final j = await _api.request('POST', '/transfers/$id/complete', body: lan ? {'via': 'lan'} : null);
+        if (!_disposed && epoch == _epoch && j is Map<String, dynamic>) {
+          _addTransfer(Transfer.fromJson(j));
+        }
+        return true;
+      } on ApiException catch (e) {
+        if (e.status >= 400 && e.status < 500) {
+          Log.warn('transfer', 'complete stopped status=${e.status} code=${e.code}');
+          return false;
+        }
+        Log.warn('transfer', 'complete attempt ${attempt + 1} failed: ${e.code}');
+      } catch (e) {
+        Log.warn('transfer', 'complete attempt ${attempt + 1} failed: ${e.runtimeType}');
+      }
+      if (attempt < 2) {
+        await Future<void>.delayed(Duration(seconds: attempt + 1));
+      }
+    }
+    return false;
+  }
+
   /// Tells the server how a download ended: complete on success, FAILED with a reason when it was our
   /// fault; an abort (cancelled / connection lost) is left to the server's own state machine.
   Future<void> _finishDownload(Transfer t, DownloadOutcome r) async {
     switch (r.status) {
       case DownloadStatus.saved:
-        await _api.request('POST', '/transfers/${t.id}/complete');
+        await _completeWithRetry(t.id);
       case DownloadStatus.checksumMismatch:
         Log.warn('transfer', 'checksum mismatch ${t.id}');
         await _fail(t, 'checksum mismatch');

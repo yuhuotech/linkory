@@ -326,4 +326,45 @@ void main() {
     expect(f.rt.state, LinkState.closed);
     await f.dispose(t);
   });
+
+  testWidgets('preserves reverse-proxy subpath in WebSocket URI', (t) async {
+    Uri? connectedUri;
+    final api = ApiClient(
+      baseUrl: 'https://nas.example/linkory/',
+      client: MockClient((_) async => http.Response('{}', 200)),
+    );
+    final rt = Realtime(
+      api,
+      now: () => TestWidgetsFlutterBinding.instance.clock.now(),
+      channelFactory: (uri, _) {
+        connectedUri = uri;
+        return _Channel();
+      },
+    );
+    addTearDown(() {
+      rt.dispose();
+      api.raw.close();
+    });
+    rt.start();
+    await t.pump();
+    expect(connectedUri.toString(), 'wss://nas.example/linkory/api/v1/ws');
+    rt.dispose();
+    await t.pump();
+  });
+
+  testWidgets('stalled handshake ready future times out and reconnects', (t) async {
+    final stalled = _Channel(ready: false);
+    final f = _Fixture(channel: (n) => n == 0 ? stalled : _Channel());
+    f.rt.start();
+    await t.pump();
+    expect(f.rt.state, LinkState.connecting);
+
+    await f.elapse(t, const Duration(seconds: 15));
+    expect(f.rt.state, LinkState.reconnecting);
+    expect(stalled.closes, 1);
+
+    await f.elapse(t, const Duration(seconds: 1));
+    expect(f.rt.state, LinkState.connected);
+    await f.dispose(t);
+  });
 }

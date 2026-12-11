@@ -73,8 +73,8 @@ class Realtime {
     _retry = null;
     final generation = ++_generation;
     _set(_attempt == 0 ? LinkState.connecting : LinkState.reconnecting);
-    final base = Uri.parse(api.baseUrl);
-    final url = base.replace(scheme: base.scheme == 'https' ? 'wss' : 'ws', path: '/api/v1/ws');
+    final httpWs = api.uri('/ws');
+    final url = httpWs.replace(scheme: httpWs.scheme == 'https' ? 'wss' : 'ws');
     try {
       // Access tokens are short-lived: make sure it is fresh before the handshake.
       await api.request('GET', '/conversations');
@@ -91,7 +91,7 @@ class Realtime {
         onError: (Object e) => _drop(generation, 'socket_error:${e.runtimeType}'),
         cancelOnError: true,
       );
-      await ch.ready;
+      await ch.ready.timeout(const Duration(seconds: 15));
       if (!_isCurrent(generation)) return;
       _attempt = 0;
       _lastRx = _now();
