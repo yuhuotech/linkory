@@ -43,6 +43,20 @@ extension SettingsTabX on SettingsTab {
   };
 }
 
+/// Extracts a local filesystem path from a [FilePicker.pickDirectory] result.
+/// Returns `null` for non-`file` URIs (e.g. Android SAF `content://` tree URIs)
+/// that `dart:io` `Directory` cannot write to directly.
+String? pickedDirectoryPath(Uri? uri, {bool? windows}) {
+  if (uri == null || !uri.isScheme('file')) return null;
+  final path = uri.toFilePath(windows: windows);
+  if (path.length > 1 && (path.endsWith('/') || path.endsWith(r'\'))) {
+    // Preserve Windows drive roots such as "C:\".
+    if (path.length == 3 && path[1] == ':') return path;
+    return path.substring(0, path.length - 1);
+  }
+  return path;
+}
+
 class SettingsView extends ConsumerWidget {
   const SettingsView({super.key});
 
@@ -262,9 +276,28 @@ class SettingsView extends ConsumerWidget {
                 label: '更改',
                 compact: true,
                 onPressed: () async {
-                  final dir = await FilePicker.getDirectoryPath();
-                  if (dir != null && context.mounted) {
+                  final Uri? uri;
+                  try {
+                    uri = await FilePicker.pickDirectory();
+                  } catch (_) {
+                    return;
+                  }
+                  if (uri == null || !context.mounted) return;
+                  final dir = pickedDirectoryPath(uri);
+                  if (dir != null) {
                     ref.read(storeProvider.notifier).setSaveDir(dir);
+                  } else {
+                    ScaffoldMessenger.of(context)
+                      ..clearSnackBars()
+                      ..showSnackBar(
+                        SnackBar(
+                          content: const Text('当前系统不支持直接写入所选目录，将保留默认目录'),
+                          behavior: SnackBarBehavior.floating,
+                          width: MediaQuery.sizeOf(context).width < 400
+                              ? null
+                              : 360,
+                        ),
+                      );
                   }
                 },
               ),

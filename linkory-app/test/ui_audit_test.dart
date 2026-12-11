@@ -11,6 +11,7 @@ import 'package:linkory_app/core/secrets.dart';
 import 'package:linkory_app/core/session.dart';
 import 'package:linkory_app/core/store.dart';
 import 'package:linkory_app/core/updater.dart';
+import 'package:linkory_app/features/settings/settings_view.dart';
 import 'package:linkory_app/shared/format.dart';
 import 'package:linkory_app/shared/widgets.dart';
 import 'package:linkory_app/theme/tokens.dart';
@@ -211,5 +212,29 @@ void main() {
 
     expect(File('${logFile.path}.1').existsSync(), isTrue);
     expect(logFile.lengthSync(), lessThan(128));
+  });
+
+  test('pickedDirectoryPath normalizes file URIs and rejects Android content URIs', () {
+    expect(pickedDirectoryPath(null), isNull);
+    expect(
+      pickedDirectoryPath(Uri.directory('/Users/me/下载 文件夹', windows: false), windows: false),
+      '/Users/me/下载 文件夹',
+    );
+    expect(
+      pickedDirectoryPath(Uri.directory('/', windows: false), windows: false),
+      '/',
+    );
+    expect(
+      pickedDirectoryPath(Uri.directory(r'C:\Users\me\Downloads', windows: true), windows: true),
+      r'C:\Users\me\Downloads',
+    );
+    expect(
+      pickedDirectoryPath(Uri.directory(r'C:\', windows: true), windows: true),
+      r'C:\',
+    );
+    expect(
+      pickedDirectoryPath(Uri.parse('content://com.android.externalstorage.documents/tree/primary%3ADocuments')),
+      isNull,
+    );
   });
 }
