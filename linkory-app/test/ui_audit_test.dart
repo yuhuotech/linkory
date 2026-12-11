@@ -140,8 +140,17 @@ void main() {
     expect(find.text('窄屏点通知进会话'), findsOneWidget);
 
     await t.tap(find.text('窄屏点通知进会话'));
+    await t.pump();
+    // Second rapid tap during the 150ms fade-out must not push a duplicate DetailPage.
+    if (find.text('窄屏点通知进会话').evaluate().isNotEmpty) {
+      await t.tap(find.text('窄屏点通知进会话'), warnIfMissed: false);
+    }
     await t.pumpAndSettle();
     expect(find.byTooltip('发送剪贴板文本'), findsOneWidget, reason: 'narrow tap on toast must open ChatView');
+    // One back tap must return straight to the root list, proving only one DetailPage was pushed.
+    await t.tap(find.byTooltip('返回'));
+    await t.pumpAndSettle();
+    expect(find.text('会话'), findsOneWidget);
     c.read(toastProvider.notifier).dismiss();
     await t.pump(const Duration(seconds: 6));
   });

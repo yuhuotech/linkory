@@ -114,21 +114,10 @@ class DevicesView extends ConsumerWidget {
   }
 
   Future<void> _rename(BuildContext context, WidgetRef ref, Device d) async {
-    final ctl = TextEditingController(text: d.name);
-    final String? name;
-    try {
-      name = await showDialog<String>(
-        context: context,
-        builder: (ctx) => LDialog(
-          title: '重命名设备',
-          body: LTextField(controller: ctl, autofocus: true, onSubmitted: (v) => Navigator.pop(ctx, v)),
-          confirm: '保存',
-          onConfirm: () => Navigator.pop(ctx, ctl.text),
-        ),
-      );
-    } finally {
-      ctl.dispose();
-    }
+    final name = await showDialog<String>(
+      context: context,
+      builder: (_) => _RenameDeviceDialog(initialName: d.name),
+    );
     if (!context.mounted || name == null || name.trim().isEmpty || name.trim() == d.name) return;
     try {
       await ref.read(storeProvider.notifier).renameDevice(d.id, name.trim());
@@ -158,4 +147,36 @@ class DevicesView extends ConsumerWidget {
       if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.message)));
     }
   }
+}
+
+/// Owns its [TextEditingController] so disposal waits until the dialog exit animation completes.
+class _RenameDeviceDialog extends StatefulWidget {
+  const _RenameDeviceDialog({required this.initialName});
+  final String initialName;
+  @override
+  State<_RenameDeviceDialog> createState() => _RenameDeviceDialogState();
+}
+
+class _RenameDeviceDialogState extends State<_RenameDeviceDialog> {
+  late final TextEditingController _ctl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctl = TextEditingController(text: widget.initialName);
+  }
+
+  @override
+  void dispose() {
+    _ctl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => LDialog(
+        title: '重命名设备',
+        body: LTextField(controller: _ctl, autofocus: true, onSubmitted: (v) => Navigator.pop(context, v)),
+        confirm: '保存',
+        onConfirm: () => Navigator.pop(context, _ctl.text),
+      );
 }

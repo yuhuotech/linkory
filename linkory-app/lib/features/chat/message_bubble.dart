@@ -93,7 +93,26 @@ class _MessageBubbleState extends ConsumerState<MessageBubble> {
             maxLines: collapsed ? 4 : null,
             overflow: collapsed ? TextOverflow.fade : TextOverflow.clip,
             style: Type.body.copyWith(color: c.text1, fontSize: 13, height: 1.5, fontFamilyFallback: Type.monoFallback))
-        : SelectableText(msg.content, style: Type.body.copyWith(color: c.text1, fontSize: 14, height: 1.5));
+        : SelectableText(
+            msg.content,
+            style: Type.body.copyWith(color: c.text1, fontSize: 14, height: 1.5),
+            contextMenuBuilder: (ctx, editableState) {
+              final items = [
+                ...editableState.contextMenuButtonItems,
+                ContextMenuButtonItem(
+                  label: '删除本地记录',
+                  onPressed: () {
+                    ContextMenuController.removeAny();
+                    ref.read(storeProvider.notifier).deleteMessage(msg);
+                  },
+                ),
+              ];
+              return AdaptiveTextSelectionToolbar.buttonItems(
+                anchors: editableState.contextMenuAnchors,
+                buttonItems: items,
+              );
+            },
+          );
 
     Widget inner = Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),

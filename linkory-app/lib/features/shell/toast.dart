@@ -28,11 +28,32 @@ class UnreadBadge extends StatelessWidget {
 
 /// Banner for a message that arrives while the window is in front but another conversation is open
 /// (no system notification in that case, like WeChat). Click to open the conversation.
-class MessageToast extends ConsumerWidget {
+class MessageToast extends ConsumerStatefulWidget {
   const MessageToast({super.key});
+  @override
+  ConsumerState<MessageToast> createState() => _MessageToastState();
+}
+
+class _MessageToastState extends ConsumerState<MessageToast> {
+  int? _openedToastId;
+
+  Future<void> _open(Toast t) async {
+    if (_openedToastId == t.id) return; // ignore extra taps during the 150ms fade-out
+    _openedToastId = t.id;
+    await ref.read(storeProvider.notifier).openConversation(t.peerId);
+    if (!mounted || !isNarrow(context)) return;
+    if (ref.read(storeProvider).device(t.peerId) == null) return;
+    final nav = Navigator.of(context);
+    nav.popUntil((r) => r.isFirst);
+    nav.push(
+      MaterialPageRoute<void>(
+        builder: (_) => DetailPage(child: ChatView(key: ValueKey(t.peerId), peerId: t.peerId)),
+      ),
+    );
+  }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final t = ref.watch(toastProvider);
     final c = context.c;
     final peer = t == null ? null : ref.watch(storeProvider.select((s) => s.device(t.peerId)));
@@ -49,16 +70,7 @@ class MessageToast extends ConsumerWidget {
               key: ValueKey(t.id),
               cursor: SystemMouseCursors.click,
               child: GestureDetector(
-                onTap: () {
-                  ref.read(storeProvider.notifier).openConversation(t.peerId);
-                  if (isNarrow(context)) {
-                    Navigator.of(context).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => DetailPage(child: ChatView(key: ValueKey(t.peerId), peerId: t.peerId)),
-                      ),
-                    );
-                  }
-                },
+                onTap: () => _open(t),
                 child: Container(
                   width: 320,
                   padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
