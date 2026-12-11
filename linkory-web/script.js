@@ -9,11 +9,11 @@ themes.forEach(button => button.addEventListener('click', () => {
   themes.forEach(item => item.setAttribute('aria-pressed', String(item === button)));
 }));
 
-const patterns = {
-  windows: /-windows-x64-setup\.exe$/,
-  macos: /-macos\.dmg$/,
-  linux: /-linux-amd64\.deb$/,
-  android: /-android\.apk$/,
+const suffixes = {
+  windows: 'windows-x64-setup.exe',
+  macos: 'macos.dmg',
+  linux: 'linux-amd64.deb',
+  android: 'android.apk',
 };
 async function loadRelease() {
   const controller = new AbortController();
@@ -26,15 +26,23 @@ async function loadRelease() {
     const release = await response.json();
     if (release.draft || release.prerelease || !Array.isArray(release.assets) ||
         !/^v?\d+\.\d+\.\d+$/.test(release.tag_name)) throw new Error('Invalid release');
+    const ver = release.tag_name.replace(/^v/, '');
     document.getElementById('release-label').textContent = `最新正式版 ${release.tag_name}`;
     document.querySelectorAll('[data-platform]').forEach(card => {
-      const asset = release.assets.find(item => typeof item.name === 'string' &&
-        item.name.startsWith(`Linkory-${release.tag_name.replace(/^v/, '')}-`) &&
-        patterns[card.dataset.platform].test(item.name));
-      if (!asset) return;
-      const url = new URL(asset.browser_download_url);
-      if (url.protocol !== 'https:' || url.hostname !== 'github.com' ||
-          !url.pathname.startsWith('/yuhuotech/linkory/releases/download/')) return;
+      const platform = card.dataset.platform;
+      if (!Object.hasOwn(suffixes, platform)) return;
+      const expectedName = `Linkory-${ver}-${suffixes[platform]}`;
+      const asset = release.assets.find(item => item && item.name === expectedName);
+      if (!asset || typeof asset.browser_download_url !== 'string') return;
+      let url;
+      try {
+        url = new URL(asset.browser_download_url);
+      } catch {
+        return;
+      }
+      const expectedPath = `/yuhuotech/linkory/releases/download/${release.tag_name}/${expectedName}`;
+      if (url.origin !== 'https://github.com' || url.username || url.password ||
+          url.search || url.hash || url.pathname !== expectedPath) return;
       card.querySelector('.download-link').href = url.href;
     });
   } catch {

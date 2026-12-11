@@ -36,5 +36,32 @@ async function run(fetch) {
   const unsafe = await run(response({ ...release, assets: assets.map(asset => ({ ...asset,
     browser_download_url: 'https://untrusted.example/installer.exe' })) }));
   unsafe.cards.forEach(card => assert.equal(card.link.href, 'https://github.com/yuhuotech/linkory/releases'));
+
+  // Malformed URL on one asset must not break other platforms or revert the release label.
+  const partialBad = await run(response({
+    ...release,
+    assets: [
+      null,
+      { name: 'Linkory-1.2.3-windows-x64-setup.exe', browser_download_url: 'not a valid url' },
+      assets[1],
+      assets[2],
+      assets[3],
+    ],
+  }));
+  assert.equal(partialBad.label.textContent, '最新正式版 v1.2.3');
+  assert.equal(partialBad.cards[0].link.href, 'https://github.com/yuhuotech/linkory/releases');
+  assert.match(partialBad.cards[1].link.href, /Linkory-1\.2\.3-macos\.dmg$/);
+
+  // Reject userinfo, non-default ports, wrong release tag, query strings, and extra filename segments.
+  for (const badAsset of [
+    { name: 'Linkory-1.2.3-macos.dmg', browser_download_url: 'https://evil@github.com/yuhuotech/linkory/releases/download/v1.2.3/Linkory-1.2.3-macos.dmg' },
+    { name: 'Linkory-1.2.3-macos.dmg', browser_download_url: 'https://github.com:8443/yuhuotech/linkory/releases/download/v1.2.3/Linkory-1.2.3-macos.dmg' },
+    { name: 'Linkory-1.2.3-macos.dmg', browser_download_url: 'https://github.com/yuhuotech/linkory/releases/download/v0.0.1/Linkory-1.2.3-macos.dmg' },
+    { name: 'Linkory-1.2.3-macos.dmg', browser_download_url: 'https://github.com/yuhuotech/linkory/releases/download/v1.2.3/Linkory-1.2.3-macos.dmg?x=1' },
+    { name: 'Linkory-1.2.3-rc1-macos.dmg', browser_download_url: 'https://github.com/yuhuotech/linkory/releases/download/v1.2.3/Linkory-1.2.3-rc1-macos.dmg' },
+  ]) {
+    const res = await run(response({ ...release, assets: [badAsset] }));
+    assert.equal(res.cards[1].link.href, 'https://github.com/yuhuotech/linkory/releases');
+  }
   console.log('PASS: latest assets, network/API failure, prerelease rejection and untrusted URL rejection');
 })().catch(error => { console.error(error); process.exitCode = 1; });
