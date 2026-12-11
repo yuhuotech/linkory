@@ -11,20 +11,32 @@ import '../../theme/tokens.dart';
 String _when(DateTime? t) => t == null ? '尚未检查' : fmtDaySeparator(t);
 
 /// Opens the "new version" dialog (also reachable from the update arrow above the settings button).
-Future<void> showUpdateDialog(BuildContext context) => showDialog<void>(context: context, builder: (_) => const _UpdateDialog());
+Future<void> showUpdateDialog(BuildContext context) =>
+    showDialog<void>(context: context, barrierDismissible: false, builder: (_) => const _UpdateDialog());
 
-class _UpdateDialog extends ConsumerWidget {
+class _UpdateDialog extends ConsumerStatefulWidget {
   const _UpdateDialog();
+  @override
+  ConsumerState<_UpdateDialog> createState() => _UpdateDialogState();
+}
+
+class _UpdateDialogState extends ConsumerState<_UpdateDialog> {
+  bool _popped = false;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final c = context.c;
     final u = ref.watch(updateProvider);
     final n = ref.read(updateProvider.notifier);
     final info = u.latest;
     if (info == null) {
       // Everything was applied or withdrawn while the dialog was open.
-      WidgetsBinding.instance.addPostFrameCallback((_) => Navigator.of(context).maybePop());
+      if (!_popped) {
+        _popped = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) Navigator.of(context).maybePop();
+        });
+      }
       return const SizedBox.shrink();
     }
     final plan = u.install;
@@ -34,87 +46,121 @@ class _UpdateDialog extends ConsumerWidget {
           child: Row(children: [SizedBox(width: 72, child: Text(k, style: Type.body.copyWith(color: c.text3))), Expanded(child: v)]),
         );
     final notes = shortNotes(info.notes);
-    return Dialog(
-      backgroundColor: c.bgCard,
-      elevation: 0,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(Radii.dialog), side: BorderSide(color: c.border)),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 440),
-        child: Padding(
-          padding: const EdgeInsets.all(20),
-          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Row(children: [
-              Icon(LucideIcons.circleArrowUp, size: 20, color: c.action),
-              const SizedBox(width: 8),
-              Expanded(child: Text('发现新版本', style: Type.title.copyWith(color: c.text1))),
-              if (!u.busy) LIconButton(icon: LucideIcons.x, tooltip: '关闭', onPressed: () => Navigator.of(context).maybePop()),
-            ]),
-            const SizedBox(height: 12),
-            kv('当前版本', Text(appVersion, style: Type.body.copyWith(color: c.text1))),
-            kv(
-                '最新版本',
-                Row(children: [
-                  Text(info.version.toString(), style: Type.strong.copyWith(color: c.actionText)),
-                  if (info.prerelease) ...[const SizedBox(width: 6), const LBadge('预发布')],
-                  if (info.publishedAt != null) ...[const SizedBox(width: 8), Text(_when(info.publishedAt!.toLocal()), style: Type.caption.copyWith(color: c.text3))],
-                ])),
-            if (notes.isNotEmpty) ...[
-              const SizedBox(height: 10),
-              Container(
-                constraints: const BoxConstraints(maxHeight: 160),
-                width: double.infinity,
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(color: c.bgSubtle, borderRadius: BorderRadius.circular(Radii.control)),
-                child: SingleChildScrollView(child: ReleaseNotes(data: notes)),
-              ),
-            ],
-            if (plan?.manualReason != null) ...[
-              const SizedBox(height: 10),
-              Text(plan!.manualReason!, style: Type.caption.copyWith(color: c.text3)),
-            ],
-            if (!u.busy) ...[
-              const SizedBox(height: 14),
-              Text('下载源', style: Type.caption.copyWith(color: c.text3)),
-              const SizedBox(height: 6),
-              const UpdateSourcePicker(),
-            ],
-            if (u.phase == UpdatePhase.downloading || u.phase == UpdatePhase.installing) ...[
-              const SizedBox(height: 14),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(2),
-                child: LinearProgressIndicator(
-                    value: u.phase == UpdatePhase.installing ? null : u.progress, minHeight: 4, backgroundColor: c.bgSubtle, color: c.action),
-              ),
-              const SizedBox(height: 6),
-              Text(u.phase == UpdatePhase.installing ? '正在安装，应用即将自动重启…' : '正在下载 ${(u.progress * 100).floor()}%', style: Type.caption.copyWith(color: c.text2)),
-            ],
-            if (u.error != null) ...[
-              const SizedBox(height: 10),
-              Text(u.error!, style: Type.caption.copyWith(color: c.dangerText)),
-            ],
-            const SizedBox(height: 18),
-            Row(children: [
-              if (!u.busy) LButton(label: '忽略此版本', variant: BtnVariant.ghost, compact: true, onPressed: () async {
-                    await n.ignoreLatest();
-                    if (context.mounted) Navigator.of(context).maybePop();
-                  }),
-              const Spacer(),
-              if (u.phase == UpdatePhase.downloading)
-                LButton(label: '取消', onPressed: n.cancelDownload)
-              else ...[
-                LButton(label: '前往下载页', icon: LucideIcons.externalLink, onPressed: u.busy ? null : n.openReleasePage),
-                if (can) ...[
-                  const SizedBox(width: 8),
-                  LButton(
-                      label: u.phase == UpdatePhase.installing ? '安装中…' : '立即更新',
-                      variant: BtnVariant.solid,
-                      icon: LucideIcons.download,
-                      loading: u.phase == UpdatePhase.installing,
-                      onPressed: u.busy ? null : n.install),
-                ],
+    return PopScope(
+      canPop: !u.busy,
+      child: Dialog(
+        backgroundColor: c.bgCard,
+        elevation: 0,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(Radii.dialog), side: BorderSide(color: c.border)),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 440),
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                Icon(LucideIcons.circleArrowUp, size: 20, color: c.action),
+                const SizedBox(width: 8),
+                Expanded(child: Text('发现新版本', style: Type.title.copyWith(color: c.text1))),
+                if (!u.busy) LIconButton(icon: LucideIcons.x, tooltip: '关闭', onPressed: () => Navigator.of(context).maybePop()),
+              ]),
+              const SizedBox(height: 12),
+              kv('当前版本', Text(appVersion, style: Type.body.copyWith(color: c.text1))),
+              kv(
+                  '最新版本',
+                  Row(children: [
+                    Text(info.version.toString(), style: Type.strong.copyWith(color: c.actionText)),
+                    if (info.prerelease) ...[const SizedBox(width: 6), const LBadge('预发布')],
+                    if (info.publishedAt != null) ...[
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: Text(
+                          _when(info.publishedAt!.toLocal()),
+                          style: Type.caption.copyWith(color: c.text3),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
+                  ])),
+              if (notes.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Container(
+                  constraints: const BoxConstraints(maxHeight: 160),
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(color: c.bgSubtle, borderRadius: BorderRadius.circular(Radii.control)),
+                  child: SingleChildScrollView(child: ReleaseNotes(data: notes)),
+                ),
               ],
+              if (plan?.manualReason != null) ...[
+                const SizedBox(height: 10),
+                Text(plan!.manualReason!, style: Type.caption.copyWith(color: c.text3)),
+              ],
+              if (!u.busy) ...[
+                const SizedBox(height: 14),
+                Text('下载源', style: Type.caption.copyWith(color: c.text3)),
+                const SizedBox(height: 6),
+                const UpdateSourcePicker(),
+              ],
+              if (u.phase == UpdatePhase.downloading || u.phase == UpdatePhase.installing) ...[
+                const SizedBox(height: 14),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(2),
+                  child: LinearProgressIndicator(
+                      value: u.phase == UpdatePhase.installing ? null : u.progress, minHeight: 4, backgroundColor: c.bgSubtle, color: c.action),
+                ),
+                const SizedBox(height: 6),
+                Text(u.phase == UpdatePhase.installing ? '正在安装，应用即将自动重启…' : '正在下载 ${(u.progress * 100).floor()}%', style: Type.caption.copyWith(color: c.text2)),
+              ],
+              if (u.error != null) ...[
+                const SizedBox(height: 10),
+                Text(u.error!, style: Type.caption.copyWith(color: c.dangerText)),
+              ],
+              const SizedBox(height: 18),
+              LayoutBuilder(builder: (context, box) {
+                final ignoreBtn = !u.busy
+                    ? LButton(
+                        label: '忽略此版本',
+                        variant: BtnVariant.ghost,
+                        compact: true,
+                        onPressed: () async {
+                          await n.ignoreLatest();
+                          if (context.mounted) Navigator.of(context).maybePop();
+                        },
+                      )
+                    : null;
+                final primaryBtns = [
+                  if (u.phase == UpdatePhase.downloading)
+                    LButton(label: '取消', onPressed: n.cancelDownload)
+                  else ...[
+                    LButton(label: '前往下载页', icon: LucideIcons.externalLink, onPressed: u.busy ? null : n.openReleasePage),
+                    if (can)
+                      LButton(
+                          label: u.phase == UpdatePhase.installing ? '安装中…' : '立即更新',
+                          variant: BtnVariant.solid,
+                          icon: LucideIcons.download,
+                          loading: u.phase == UpdatePhase.installing,
+                          onPressed: u.busy ? null : n.install),
+                  ],
+                ];
+                if (box.maxWidth < 340) {
+                  return Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    alignment: WrapAlignment.end,
+                    children: [?ignoreBtn, ...primaryBtns],
+                  );
+                }
+                return Row(children: [
+                  ?ignoreBtn,
+                  const Spacer(),
+                  for (var i = 0; i < primaryBtns.length; i++) ...[
+                    if (i > 0) const SizedBox(width: 8),
+                    primaryBtns[i],
+                  ],
+                ]);
+              }),
             ]),
-          ]),
+          ),
         ),
       ),
     );
@@ -178,14 +224,14 @@ class UpdatePanel extends ConsumerWidget {
           Row(mainAxisSize: MainAxisSize.min, children: [
             LSwitch(value: u.autoCheck, onChanged: n.setAutoCheck),
             const SizedBox(width: 10),
-            Text('每小时检查一次', style: Type.body.copyWith(color: c.text2)),
+            Flexible(child: Text('每小时检查一次', style: Type.body.copyWith(color: c.text2))),
           ])),
       row(
           '预发布版本',
           Row(mainAxisSize: MainAxisSize.min, children: [
             LSwitch(value: u.includePrerelease, onChanged: n.setIncludePrerelease),
             const SizedBox(width: 10),
-            Text('也提示测试版（rc / beta）', style: Type.body.copyWith(color: c.text2)),
+            Flexible(child: Text('也提示测试版（rc / beta）', style: Type.body.copyWith(color: c.text2))),
           ])),
       row('下载源', const UpdateSourcePicker(recheck: true)),
       if (u.available && u.install?.manualReason != null) row('说明', Text(u.install!.manualReason!, style: Type.caption.copyWith(color: c.text3))),
@@ -213,9 +259,8 @@ class UpdateSourcePicker extends ConsumerWidget {
           onPressed: u.busy ? null : () => n.setSource(s, recheck: recheck),
         );
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Row(mainAxisSize: MainAxisSize.min, children: [
+      Wrap(spacing: 6, runSpacing: 6, children: [
         opt(UpdateSource.github, 'GitHub 官方'),
-        const SizedBox(width: 6),
         opt(UpdateSource.mirror, '国内加速'),
       ]),
       const SizedBox(height: 6),

@@ -5,6 +5,8 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 import '../../core/store.dart';
 import '../../shared/widgets.dart';
 import '../../theme/tokens.dart';
+import '../chat/chat_view.dart';
+import 'shell.dart';
 
 /// Unread count pill (orange, 99+ cap) used on conversation rows.
 class UnreadBadge extends StatelessWidget {
@@ -47,7 +49,16 @@ class MessageToast extends ConsumerWidget {
               key: ValueKey(t.id),
               cursor: SystemMouseCursors.click,
               child: GestureDetector(
-                onTap: () => ref.read(storeProvider.notifier).openConversation(t.peerId),
+                onTap: () {
+                  ref.read(storeProvider.notifier).openConversation(t.peerId);
+                  if (isNarrow(context)) {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => DetailPage(child: ChatView(key: ValueKey(t.peerId), peerId: t.peerId)),
+                      ),
+                    );
+                  }
+                },
                 child: Container(
                   width: 320,
                   padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),

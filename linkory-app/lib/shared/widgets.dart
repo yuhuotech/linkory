@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
@@ -23,7 +25,7 @@ class ReleaseNotes extends StatelessWidget {
       onTapLink: (_, href, _) {
         final uri = href == null ? null : Uri.tryParse(href);
         if (uri != null && ['https', 'http'].contains(uri.scheme) && uri.host.isNotEmpty) {
-          launchUrl(uri, mode: LaunchMode.externalApplication);
+          unawaited(launchUrl(uri, mode: LaunchMode.externalApplication).catchError((_) => false));
         }
       },
       styleSheet: MarkdownStyleSheet(
@@ -249,8 +251,9 @@ class LSelect<T> extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (options.isEmpty) return const SizedBox.shrink();
     final c = context.c;
-    final selected = options.firstWhere((option) => option.value == value);
+    final selected = options.firstWhere((option) => option.value == value, orElse: () => options.first);
     return LayoutBuilder(builder: (context, box) => MenuAnchor(
       alignmentOffset: const Offset(0, 4),
       style: MenuStyle(
@@ -504,9 +507,9 @@ class PageHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.c;
-    // Pushed detail pages on narrow screens get a back button.
-    final back = isNarrow(context) && (ModalRoute.of(context)?.canPop ?? false);
-    return DragArea(child: Container(
+    // Any pushed detail page keeps a back button even if the window is later resized wider.
+    final back = ModalRoute.of(context)?.canPop ?? false;
+    return Container(
       height: 52,
       padding: EdgeInsets.only(left: back ? 8 : 24, right: 16),
       decoration: BoxDecoration(border: Border(bottom: BorderSide(color: c.border))),
@@ -517,13 +520,18 @@ class PageHeader extends StatelessWidget {
         ],
         if (leading != null) ...[leading!, const SizedBox(width: 10)],
         Expanded(
-          child: Row(children: [
-            Flexible(child: Text(title, style: Type.title.copyWith(color: c.text1), overflow: TextOverflow.ellipsis)),
-            if (subtitle != null) ...[
-              const SizedBox(width: 8),
-              Text(subtitle!, style: Type.body.copyWith(color: c.text3)),
-            ],
-          ]),
+          child: DragArea(
+            child: SizedBox(
+              height: double.infinity,
+              child: Row(children: [
+                Flexible(child: Text(title, style: Type.title.copyWith(color: c.text1), overflow: TextOverflow.ellipsis)),
+                if (subtitle != null) ...[
+                  const SizedBox(width: 8),
+                  Text(subtitle!, style: Type.body.copyWith(color: c.text3)),
+                ],
+              ]),
+            ),
+          ),
         ),
         for (final a in actions) ...[const SizedBox(width: 8), a],
         if (hasCustomWindowControls || debugShowWindowControls) ...[
@@ -533,7 +541,7 @@ class PageHeader extends StatelessWidget {
           const WindowControls(),
         ],
       ]),
-    ));
+    );
   }
 }
 
@@ -687,7 +695,9 @@ class _WindowControlsState extends State<WindowControls> with WindowListener {
     super.initState();
     if (!debugShowWindowControls) {
       windowManager.addListener(this);
-      windowManager.isMaximized().then((v) => mounted ? setState(() => _maximized = v) : null);
+      windowManager.isMaximized().then((v) {
+        if (mounted) setState(() => _maximized = v);
+      }).catchError((_) {});
     }
   }
 
@@ -698,13 +708,24 @@ class _WindowControlsState extends State<WindowControls> with WindowListener {
   }
 
   @override
-  void onWindowMaximize() => setState(() => _maximized = true);
+  void onWindowMaximize() {
+    if (mounted) setState(() => _maximized = true);
+  }
+
   @override
-  void onWindowUnmaximize() => setState(() => _maximized = false);
+  void onWindowUnmaximize() {
+    if (mounted) setState(() => _maximized = false);
+  }
+
   @override
-  void onWindowEnterFullScreen() => setState(() => _maximized = true);
+  void onWindowEnterFullScreen() {
+    if (mounted) setState(() => _maximized = true);
+  }
+
   @override
-  void onWindowLeaveFullScreen() => setState(() => _maximized = false);
+  void onWindowLeaveFullScreen() {
+    if (mounted) setState(() => _maximized = false);
+  }
 
   @override
   Widget build(BuildContext context) => Row(mainAxisSize: MainAxisSize.min, children: [

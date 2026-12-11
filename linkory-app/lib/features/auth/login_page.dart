@@ -48,13 +48,8 @@ class LoginCard extends ConsumerStatefulWidget {
 }
 
 class _LoginCardState extends ConsumerState<LoginCard> {
-  late final _server = TextEditingController(
-    // On the web the page's own server is the "本站" choice; the custom field starts empty.
-    text: kIsWeb && ref.read(sessionProvider).serverUrl == browserOrigin() ? '' : ref.read(sessionProvider).serverUrl,
-  );
-  late final _user = TextEditingController(
-    text: ref.read(sessionProvider).username,
-  );
+  late final TextEditingController _server;
+  late final TextEditingController _user;
   final _pass = TextEditingController();
   final _confirmPass = TextEditingController();
   final _confirmFocus = FocusNode();
@@ -64,9 +59,13 @@ class _LoginCardState extends ConsumerState<LoginCard> {
   @override
   void initState() {
     super.initState();
+    final sess = ref.read(sessionProvider);
+    // On the web the page's own server is the "本站" choice; the custom field starts empty.
+    _server = TextEditingController(text: kIsWeb && sess.serverUrl == browserOrigin() ? '' : sess.serverUrl);
+    _user = TextEditingController(text: sess.username);
     final servers = ref.read(officialServersProvider);
     for (final server in servers) {
-      if (server.matches(_server.text) || (kIsWeb && server.url == ref.read(sessionProvider).serverUrl)) _officialUrl = server.url;
+      if (server.matches(_server.text) || (kIsWeb && server.url == sess.serverUrl)) _officialUrl = server.url;
     }
     if (servers.isNotEmpty &&
         !ref.read(prefsProvider).containsKey('server_url') &&
@@ -93,6 +92,14 @@ class _LoginCardState extends ConsumerState<LoginCard> {
       setState(() => _error = '请输入完整的服务器地址，例如 https://linkory.example.com');
       return;
     }
+    if (kIsWeb &&
+        browserOrigin().startsWith('https://') &&
+        uri.scheme != 'https' &&
+        uri.host != 'localhost' &&
+        uri.host != '127.0.0.1') {
+      setState(() => _error = 'HTTPS 网页版只能连接 https:// 服务器');
+      return;
+    }
     if (_register &&
         (_confirmPass.text.isEmpty || _pass.text != _confirmPass.text)) {
       setState(
@@ -114,6 +121,8 @@ class _LoginCardState extends ConsumerState<LoginCard> {
       await s.login(server, _user.text.trim(), _pass.text);
     } on ApiException catch (e) {
       if (mounted) setState(() => _error = e.message);
+    } catch (_) {
+      if (mounted) setState(() => _error = '登录失败，请稍后重试');
     } finally {
       if (mounted) setState(() => _busy = false);
     }

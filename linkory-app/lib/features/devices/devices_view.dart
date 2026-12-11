@@ -115,16 +115,21 @@ class DevicesView extends ConsumerWidget {
 
   Future<void> _rename(BuildContext context, WidgetRef ref, Device d) async {
     final ctl = TextEditingController(text: d.name);
-    final name = await showDialog<String>(
-      context: context,
-      builder: (ctx) => LDialog(
-        title: '重命名设备',
-        body: LTextField(controller: ctl, autofocus: true, onSubmitted: (v) => Navigator.pop(ctx, v)),
-        confirm: '保存',
-        onConfirm: () => Navigator.pop(ctx, ctl.text),
-      ),
-    );
-    if (name == null || name.trim().isEmpty || name.trim() == d.name) return;
+    final String? name;
+    try {
+      name = await showDialog<String>(
+        context: context,
+        builder: (ctx) => LDialog(
+          title: '重命名设备',
+          body: LTextField(controller: ctl, autofocus: true, onSubmitted: (v) => Navigator.pop(ctx, v)),
+          confirm: '保存',
+          onConfirm: () => Navigator.pop(ctx, ctl.text),
+        ),
+      );
+    } finally {
+      ctl.dispose();
+    }
+    if (!context.mounted || name == null || name.trim().isEmpty || name.trim() == d.name) return;
     try {
       await ref.read(storeProvider.notifier).renameDevice(d.id, name.trim());
     } on ApiException catch (e) {
@@ -143,6 +148,14 @@ class DevicesView extends ConsumerWidget {
         onConfirm: () => Navigator.pop(ctx, true),
       ),
     );
-    if (ok == true) await ref.read(storeProvider.notifier).removeDevice(d.id);
+    if (ok != true || !context.mounted) return;
+    try {
+      await ref.read(storeProvider.notifier).removeDevice(d.id);
+      if (context.mounted && (ModalRoute.of(context)?.canPop ?? false)) {
+        await Navigator.of(context).maybePop();
+      }
+    } on ApiException catch (e) {
+      if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.message)));
+    }
   }
 }

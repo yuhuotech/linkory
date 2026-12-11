@@ -236,9 +236,15 @@ class DesktopShell with TrayListener, WindowListener {
   // ---- launch at login -------------------------------------------------------------------
 
   static const _channel = MethodChannel('com.yuhuo.linkory/autostart');
-  static final _linuxFile = File(
-    '${Platform.environment['HOME']}/.config/autostart/linkory.desktop',
-  );
+  static File? _linuxAutostartFile() {
+    final home = Platform.environment['HOME'];
+    if (home == null || home.isEmpty) return null;
+    return File('$home/.config/autostart/linkory.desktop');
+  }
+
+  static String _desktopExec(String path) =>
+      '"${path.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"';
+
   static const _winKey = r'HKCU\Software\Microsoft\Windows\CurrentVersion\Run';
 
   static Future<bool> autostartEnabled() async {
@@ -246,7 +252,7 @@ class DesktopShell with TrayListener, WindowListener {
       if (Platform.isMacOS) {
         return await _channel.invokeMethod<bool>('isEnabled') ?? false;
       }
-      if (Platform.isLinux) return _linuxFile.existsSync();
+      if (Platform.isLinux) return _linuxAutostartFile()?.existsSync() ?? false;
       if (Platform.isWindows) {
         return (await Process.run('reg', [
               'query',
@@ -268,13 +274,15 @@ class DesktopShell with TrayListener, WindowListener {
           on,
         ); // SMAppService login item (macOS 13+)
       } else if (Platform.isLinux) {
+        final f = _linuxAutostartFile();
+        if (f == null) return;
         if (on) {
-          await _linuxFile.parent.create(recursive: true);
-          await _linuxFile.writeAsString(
-            '[Desktop Entry]\nType=Application\nName=Linkory\nExec=${Platform.resolvedExecutable}\nX-GNOME-Autostart-enabled=true\n',
+          await f.parent.create(recursive: true);
+          await f.writeAsString(
+            '[Desktop Entry]\nType=Application\nName=Linkory\nExec=${_desktopExec(Platform.resolvedExecutable)}\nX-GNOME-Autostart-enabled=true\n',
           );
-        } else if (_linuxFile.existsSync()) {
-          await _linuxFile.delete();
+        } else if (f.existsSync()) {
+          await f.delete();
         }
       } else if (Platform.isWindows) {
         await Process.run(
@@ -333,10 +341,13 @@ class DesktopShell with TrayListener, WindowListener {
   }
 
   bool _asking = false;
+  bool _quitting = false;
 
   /// Quit: hide the window first so the user never watches the engine tear down, time each step
   /// (logs/linkory.log, tag `quit`), and force the process out if teardown hangs.
   Future<void> quit() async {
+    if (_quitting) return;
+    _quitting = true;
     final sw = Stopwatch()..start();
     Future<void> step(String name, Future<void> Function() f) async {
       final t = sw.elapsedMilliseconds;

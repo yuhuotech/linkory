@@ -93,12 +93,15 @@ class _ImageViewerState extends State<_ImageViewer> {
                     child: Center(
                       child: Padding(
                         padding: const EdgeInsets.fromLTRB(24, 64, 24, 24),
-                        child: Image.file(
-                          File(widget.path),
+                        child: Image(
+                          image: ResizeImage(
+                            FileImage(File(widget.path)),
+                            width: maxDecode,
+                            height: maxDecode,
+                            policy: ResizeImagePolicy.fit,
+                          ),
                           fit: BoxFit.contain,
                           filterQuality: FilterQuality.medium,
-                          // Decode no larger than needed for any realistic window.
-                          cacheWidth: maxDecode,
                           errorBuilder: (_, _, _) => Text(
                             '无法显示这张图片',
                             style: Type.body.copyWith(color: Colors.white70),
@@ -135,11 +138,14 @@ class _ImageViewerState extends State<_ImageViewer> {
                           overflow: TextOverflow.ellipsis,
                         ),
                       ),
-                      _ViewerButton(
-                    icon: _zoomed ? LucideIcons.zoomOut : LucideIcons.zoomIn,
-                    tooltip: _zoomed ? '还原' : '放大',
-                    onTap: () => _toggleZoom(MediaQuery.sizeOf(context)),
-                  ),
+                      ValueListenableBuilder<Matrix4>(
+                        valueListenable: _tc,
+                        builder: (_, _, _) => _ViewerButton(
+                          icon: _zoomed ? LucideIcons.zoomOut : LucideIcons.zoomIn,
+                          tooltip: _zoomed ? '还原' : '放大',
+                          onTap: () => _toggleZoom(MediaQuery.sizeOf(context)),
+                        ),
+                      ),
                   if (widget.onOpen != null)
                         _ViewerButton(
                           icon: LucideIcons.externalLink,

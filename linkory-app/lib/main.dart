@@ -20,7 +20,7 @@ import 'core/web/web_config.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Log.init();
-  await loadWebFonts();
+  unawaited(loadWebFonts());
   await loadWebConfig();
   FlutterError.onError = (d) {
     Log.error('flutter', d.exception, d.stack);

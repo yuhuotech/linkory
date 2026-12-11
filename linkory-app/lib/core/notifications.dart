@@ -131,7 +131,7 @@ class WebNotifier implements SystemNotifier {
   static const _title = '连信 Linkory';
   @override
   Future<void> show({required String peerId, required String title, required String body, required int count}) async =>
-      browserNotifyShow(tag: peerId, title: title, body: body, onClick: () => onNotificationTap?.call(peerId));
+      browserNotifyShow(tag: peerId, title: title, body: count > 1 ? '[$count 条] $body' : body, onClick: () => onNotificationTap?.call(peerId));
   @override
   Future<void> clear(String peerId) async => browserNotifyClose(peerId);
   @override

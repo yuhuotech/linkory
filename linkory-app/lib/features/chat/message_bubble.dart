@@ -29,6 +29,49 @@ class _MessageBubbleState extends ConsumerState<MessageBubble> {
 
   bool get _long => widget.msg.content.split('\n').length > 4 || widget.msg.content.length > 240;
 
+  Future<void> _showBubbleMenu(BuildContext context, ChatMessage msg, bool clip) async {
+    final c = context.c;
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: c.bgCard,
+      shape: RoundedRectangleBorder(
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(Radii.dialog)),
+        side: BorderSide(color: c.border),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            HoverRow(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              onTap: () {
+                Navigator.pop(ctx);
+                copyText(context, msg.content);
+              },
+              child: Row(children: [
+                Icon(LucideIcons.copy, size: 16, color: c.text2),
+                const SizedBox(width: 10),
+                Text('复制', style: Type.body.copyWith(color: c.text1)),
+              ]),
+            ),
+            HoverRow(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              onTap: () {
+                Navigator.pop(ctx);
+                ref.read(storeProvider.notifier).deleteMessage(msg);
+              },
+              child: Row(children: [
+                Icon(LucideIcons.trash2, size: 16, color: c.dangerText),
+                const SizedBox(width: 10),
+                Text('删除本地记录', style: Type.body.copyWith(color: c.dangerText)),
+              ]),
+            ),
+          ]),
+        ),
+      ),
+    );
+  }
+
   BorderRadius _radius(bool mine) {
     const r = Radius.circular(Radii.panel), s = Radius.circular(4);
     final f = widget.first, l = widget.last;
@@ -90,15 +133,18 @@ class _MessageBubbleState extends ConsumerState<MessageBubble> {
       );
     }
     final failed = msg.status == MsgStatus.failed;
-    final bubble = Container(
-      constraints: BoxConstraints(maxWidth: widget.maxWidth),
-      decoration: BoxDecoration(
-        color: mine ? c.actionSoft : c.bgSubtle,
-        borderRadius: _radius(mine),
-        border: failed ? Border.all(color: c.danger.withValues(alpha: .6)) : null,
+    final bubble = GestureDetector(
+      onLongPress: () => _showBubbleMenu(context, msg, clip),
+      child: Container(
+        constraints: BoxConstraints(maxWidth: widget.maxWidth),
+        decoration: BoxDecoration(
+          color: mine ? c.actionSoft : c.bgSubtle,
+          borderRadius: _radius(mine),
+          border: failed ? Border.all(color: c.danger.withValues(alpha: .6)) : null,
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: inner,
       ),
-      clipBehavior: Clip.antiAlias,
-      child: inner,
     );
 
     // Only the last message of a group shows its delivery state; sending/failed always show.
@@ -110,22 +156,25 @@ class _MessageBubbleState extends ConsumerState<MessageBubble> {
     };
     final showStatus = mine && (widget.last || msg.status == MsgStatus.sending || failed);
 
-    // Hover tools (copy / delete the local record) with the exact time; hidden otherwise.
-    final tools = Opacity(
-      opacity: _hover ? 1 : 0,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(6, 0, 6, 2),
-        child: Row(mainAxisSize: MainAxisSize.min, children: [
-          Text(fmtClock(msg.createdAt), style: Type.badge.copyWith(color: c.text3)),
-          const SizedBox(width: 4),
-          if (!clip) LIconButton(icon: LucideIcons.copy, tooltip: '复制', size: 24, iconSize: 14, onPressed: () => copyText(context, msg.content)),
-          LIconButton(
-              icon: LucideIcons.trash2,
-              tooltip: '删除本地记录',
-              size: 24,
-              iconSize: 14,
-              onPressed: () => ref.read(storeProvider.notifier).deleteMessage(msg)),
-        ]),
+    // Hover tools (copy / delete the local record) with the exact time; hidden and non-interactive otherwise.
+    final tools = IgnorePointer(
+      ignoring: !_hover,
+      child: Opacity(
+        opacity: _hover ? 1 : 0,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(6, 0, 6, 2),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Text(fmtClock(msg.createdAt), style: Type.badge.copyWith(color: c.text3)),
+            const SizedBox(width: 4),
+            if (!clip) LIconButton(icon: LucideIcons.copy, tooltip: '复制', size: 24, iconSize: 14, onPressed: () => copyText(context, msg.content)),
+            LIconButton(
+                icon: LucideIcons.trash2,
+                tooltip: '删除本地记录',
+                size: 24,
+                iconSize: 14,
+                onPressed: () => ref.read(storeProvider.notifier).deleteMessage(msg)),
+          ]),
+        ),
       ),
     );
 

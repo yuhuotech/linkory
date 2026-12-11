@@ -36,7 +36,11 @@ class Shell extends ConsumerWidget {
       if (e != null) {
         ScaffoldMessenger.of(context)
           ..clearSnackBars()
-          ..showSnackBar(SnackBar(content: Text(e), behavior: SnackBarBehavior.floating, width: 360));
+          ..showSnackBar(SnackBar(
+            content: Text(e),
+            behavior: SnackBarBehavior.floating,
+            width: MediaQuery.sizeOf(context).width < 400 ? null : 360,
+          ));
         ref.read(storeProvider.notifier).clearError();
       }
     });
@@ -84,12 +88,29 @@ class _NarrowShell extends ConsumerWidget {
   }
 }
 
-/// Pushed detail page (chat / device / setting) on narrow screens.
-class DetailPage extends StatelessWidget {
+/// Pushed detail page (chat / device / setting) on narrow screens. Automatically pops when the
+/// window widens back to the three-column layout so the user is never stranded in a single pane.
+class DetailPage extends StatefulWidget {
   const DetailPage({super.key, required this.child});
   final Widget child;
   @override
-  Widget build(BuildContext context) => Scaffold(backgroundColor: context.c.bgApp, body: SafeArea(child: child));
+  State<DetailPage> createState() => _DetailPageState();
+}
+
+class _DetailPageState extends State<DetailPage> {
+  bool _popping = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final route = ModalRoute.of(context);
+    if (!isNarrow(context) && !_popping && (route?.isCurrent ?? false) && (route?.canPop ?? false)) {
+      _popping = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) Navigator.of(context).maybePop();
+      });
+    }
+    return Scaffold(backgroundColor: context.c.bgApp, body: SafeArea(child: widget.child));
+  }
 }
 
 class _BottomNav extends ConsumerWidget {
@@ -187,7 +208,11 @@ class _Content extends ConsumerWidget {
               ]))),
             ])
           : ChatView(key: ValueKey(st.selectedPeer), peerId: st.selectedPeer!),
-      Section.devices => DevicesView(deviceId: ref.watch(_devicePick) ?? st.self?.id ?? (guest ? 'local' : null)),
+      Section.devices => () {
+        final pickedId = ref.watch(_devicePick);
+        final validPicked = pickedId != null && st.device(pickedId) != null ? pickedId : null;
+        return DevicesView(deviceId: validPicked ?? st.self?.id ?? (guest ? 'local' : null));
+      }(),
       Section.transfers => const TransfersView(),
       Section.settings => const SettingsView(),
     };
@@ -330,16 +355,39 @@ class _LinkDot extends StatelessWidget {
 
 // ---- column 2: list panel --------------------------------------------------------------------
 
-class _ListColumn extends ConsumerWidget {
+class _ListColumn extends ConsumerStatefulWidget {
   const _ListColumn();
+  @override
+  ConsumerState<_ListColumn> createState() => _ListColumnState();
+}
+
+class _ListColumnState extends ConsumerState<_ListColumn> {
+  late final TextEditingController _searchCtrl;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  void initState() {
+    super.initState();
+    _searchCtrl = TextEditingController(text: ref.read(storeProvider).search);
+  }
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final c = context.c;
     final st = ref.watch(storeProvider);
     final store = ref.read(storeProvider.notifier);
     final guest = ref.watch(isGuestProvider);
     final local = guest ? ref.watch(guestDeviceProvider).value : null;
+    ref.listen(storeProvider.select((s) => s.search), (_, next) {
+      if (_searchCtrl.text != next) {
+        _searchCtrl.value = TextEditingValue(text: next, selection: TextSelection.collapsed(offset: next.length));
+      }
+    });
     return Container(
       color: c.bgSidebar,
       child: Column(children: [
@@ -350,6 +398,7 @@ class _ListColumn extends ConsumerWidget {
             child: Row(children: [
               Expanded(
                 child: LTextField(
+                  controller: _searchCtrl,
                   hint: '搜索设备',
                   onChanged: store.setSearch,
                   fillColor: c.bgSubtle,
@@ -395,6 +444,7 @@ class _PeerList extends ConsumerWidget {
     final c = context.c;
     final st = ref.watch(storeProvider);
     final store = ref.read(storeProvider.notifier);
+    final guest = ref.watch(isGuestProvider);
     final picked = ref.watch(_devicePick) ?? st.self?.id;
 
     DateTime? lastAt(Device d) => st.messages[d.id]?.lastOrNull?.createdAt;
@@ -423,7 +473,6 @@ class _PeerList extends ConsumerWidget {
       },
       itemBuilder: (_, i) {
         final d = sorted[i];
-        final guest = ref.watch(isGuestProvider);
         final online = (d.current && !guest) || st.isOnline(d.id);
         final last = st.messages[d.id]?.lastOrNull;
         final unread = forChat ? (st.unread[d.id] ?? 0) : 0;

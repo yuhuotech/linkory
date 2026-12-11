@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
@@ -9,6 +11,11 @@ Future<void> loadWebConfig() async {
   if (!kIsWeb) return;
   try {
     final r = await http.get(Uri.base.resolve('web-config.json')).timeout(const Duration(seconds: 5));
-    if (r.statusCode == 200) webCustomServerAllowed = r.body.contains('"custom_server":true');
+    if (r.statusCode == 200) {
+      final decoded = jsonDecode(r.body);
+      if (decoded is Map<String, dynamic>) {
+        webCustomServerAllowed = decoded['custom_server'] == true;
+      }
+    }
   } catch (_) {}
 }

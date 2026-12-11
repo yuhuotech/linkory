@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+import '../../core/api.dart';
 import '../../core/session.dart';
 import '../../core/store.dart';
 import '../../shared/widgets.dart';
@@ -55,7 +56,27 @@ class TransfersView extends ConsumerWidget {
             compact: true,
             icon: LucideIcons.trash2,
             onPressed: all.any((t) => !t.active) ? () => ref.read(storeProvider.notifier).clearFinishedTransfers() : null),
-        LIconButton(icon: LucideIcons.refreshCw, tooltip: '刷新', onPressed: () => ref.read(storeProvider.notifier).loadTransfers()),
+        LIconButton(
+          icon: LucideIcons.refreshCw,
+          tooltip: guest ? '登录后可刷新' : '刷新',
+          onPressed: guest
+              ? null
+              : () async {
+                  try {
+                    await ref.read(storeProvider.notifier).loadTransfers();
+                  } on ApiException catch (e) {
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context)
+                        ..clearSnackBars()
+                        ..showSnackBar(SnackBar(
+                          content: Text(e.message),
+                          behavior: SnackBarBehavior.floating,
+                          width: MediaQuery.sizeOf(context).width < 400 ? null : 360,
+                        ));
+                    }
+                  }
+                },
+        ),
       ]),
       if (guest) const GuestBanner(),
       if (isNarrow(context))

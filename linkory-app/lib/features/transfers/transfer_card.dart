@@ -34,12 +34,11 @@ class TransferCard extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final c = context.c;
-    final self = ref.watch(sessionProvider).deviceId;
+    final self = ref.watch(sessionProvider.select((s) => s.deviceId));
     final store = ref.read(storeProvider.notifier);
-    final st = ref.watch(storeProvider);
     final incoming = task.receiver == self;
-    final peer =
-        st.device(incoming ? task.sender : task.receiver)?.name ?? '未知设备';
+    final peerId = incoming ? task.sender : task.receiver;
+    final peer = ref.watch(storeProvider.select((s) => s.device(peerId)?.name)) ?? '未知设备';
     final ok = task.status == 'COMPLETED';
     final bad = const {
       'FAILED',
@@ -126,8 +125,11 @@ class TransferCard extends ConsumerWidget {
     }
     final elapsed = task.startedAt == null
         ? null
-        : (task.finishedAt ?? DateTime.now()).difference(task.startedAt!);
+        : task.finishedAt != null
+            ? task.finishedAt!.difference(task.startedAt!)
+            : (task.active ? DateTime.now().difference(task.startedAt!) : null);
     final detail = [
+      if (task.status == 'FAILED' && task.error.isNotEmpty) task.error,
       if (task.status == 'TRANSFERRING' && task.speed > 0)
         '${fmtBytes(task.speed.round())}/s',
       if (elapsed != null && elapsed.inSeconds > 0)
@@ -306,8 +308,14 @@ class _ImagePreviewState extends State<ImagePreview> {
   }
 
   Future<void> _probe() async {
-    final ok = await File(widget.path).exists();
-    if (mounted) setState(() => _exists = ok);
+    final target = widget.path;
+    bool ok;
+    try {
+      ok = await File(target).exists();
+    } catch (_) {
+      ok = false;
+    }
+    if (mounted && widget.path == target) setState(() => _exists = ok);
   }
 
   @override

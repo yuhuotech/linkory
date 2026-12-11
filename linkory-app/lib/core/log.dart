@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -9,9 +10,33 @@ import 'version.dart';
 /// Local file log (PRD 4.10). Never log passwords, tokens or message/file contents (PRD §7).
 class Log {
   static File? _file;
-  static const _maxBytes = 2 * 1024 * 1024;
+  static int _maxBytes = 2 * 1024 * 1024;
+  static int _written = 0;
+
+  @visibleForTesting
+  static void setFileForTest(File f, {int maxBytes = 2 * 1024 * 1024}) {
+    flush();
+    _file = f;
+    _maxBytes = maxBytes;
+    _written = f.existsSync() ? f.lengthSync() : 0;
+  }
+
+  @visibleForTesting
+  static void resetForTest() {
+    flush();
+    _file = null;
+    _maxBytes = 2 * 1024 * 1024;
+    _written = 0;
+  }
 
   static String? get dir => _file?.parent.path;
+
+  static void _rotate(File f) {
+    final old = File('${f.path}.1');
+    if (old.existsSync()) old.deleteSync();
+    if (f.existsSync()) f.renameSync(old.path);
+    _written = 0;
+  }
 
   static Future<void> init() async {
     if (kIsWeb) return;
@@ -21,9 +46,9 @@ class Log {
       await d.create(recursive: true);
       final f = File('${d.path}${Platform.pathSeparator}linkory.log');
       if (f.existsSync() && f.lengthSync() > _maxBytes) {
-        final old = File('${f.path}.1');
-        if (old.existsSync()) old.deleteSync();
-        f.renameSync(old.path);
+        _rotate(f);
+      } else {
+        _written = f.existsSync() ? f.lengthSync() : 0;
       }
       _file = f;
       info('app', 'started v$appVersion ${Platform.operatingSystem} ${Platform.operatingSystemVersion}');
@@ -45,15 +70,22 @@ class Log {
     _flushTimer ??= Timer(const Duration(milliseconds: 250), flush);
   }
 
-  /// Writes everything buffered so far. Call before the process exits.
+  /// Writes everything buffered so far and rotates if the file grew past [_maxBytes]. Call before exit.
   static void flush() {
     _flushTimer?.cancel();
     _flushTimer = null;
     if (_buf.isEmpty) return;
     final text = _buf.toString();
     _buf.clear();
+    final f = _file;
+    if (f == null) return;
     try {
-      _file?.writeAsStringSync(text, mode: FileMode.append);
+      final bytes = utf8.encode(text);
+      if (_written > 0 && _written + bytes.length > _maxBytes) {
+        _rotate(f);
+      }
+      f.writeAsBytesSync(bytes, mode: FileMode.append);
+      _written += bytes.length;
     } catch (_) {}
   }
 }

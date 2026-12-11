@@ -13,12 +13,13 @@ String two(int n) => n.toString().padLeft(2, '0');
 
 String fmtClock(DateTime t) => '${two(t.hour)}:${two(t.minute)}';
 
+int _calendarDayDiff(DateTime a, DateTime b) =>
+    DateTime.utc(a.year, a.month, a.day).difference(DateTime.utc(b.year, b.month, b.day)).inDays;
+
 /// Conversation-list style time: today → HH:mm, yesterday → 昨天, this week → 星期X, else MM/dd.
 String fmtListTime(DateTime t, [DateTime? now]) {
   now ??= DateTime.now();
-  final d0 = DateTime(now.year, now.month, now.day);
-  final d1 = DateTime(t.year, t.month, t.day);
-  final diff = d0.difference(d1).inDays;
+  final diff = _calendarDayDiff(now, t);
   if (diff <= 0) return fmtClock(t);
   if (diff == 1) return '昨天';
   if (diff < 7) return '星期${'一二三四五六日'[t.weekday - 1]}';
@@ -51,9 +52,7 @@ String fmtDuration(Duration d) {
 /// this week → "星期三 10:18", older → "3月14日 10:18" (previous years include the year).
 String fmtDaySeparator(DateTime t, [DateTime? now]) {
   now ??= DateTime.now();
-  final d0 = DateTime(now.year, now.month, now.day);
-  final d1 = DateTime(t.year, t.month, t.day);
-  final diff = d0.difference(d1).inDays;
+  final diff = _calendarDayDiff(now, t);
   final clock = fmtClock(t);
   if (diff <= 0) return clock;
   if (diff == 1) return '昨天 $clock';

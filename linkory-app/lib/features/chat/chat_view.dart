@@ -76,7 +76,13 @@ class _ChatViewState extends ConsumerState<ChatView> {
       });
 
   Future<void> _sendClipboard() async {
-    final d = await Clipboard.getData(Clipboard.kTextPlain);
+    final ClipboardData? d;
+    try {
+      d = await Clipboard.getData(Clipboard.kTextPlain);
+    } catch (_) {
+      return;
+    }
+    if (!mounted) return;
     final t = d?.text ?? '';
     if (t.trim().isEmpty) return;
     ref.read(storeProvider.notifier).sendText(widget.peerId, t, type: 'clipboard');
@@ -87,13 +93,20 @@ class _ChatViewState extends ConsumerState<ChatView> {
     if (kIsWeb) {
       // The browser's own picker keeps the files with the browser (no copy into memory).
       final picked = await browserPickFiles();
+      if (!mounted || picked.isEmpty) return;
       await ref.read(storeProvider.notifier).sendBrowserFiles(widget.peerId, picked);
-      _toBottom();
+      if (mounted) _toBottom();
       return;
     }
-    final files = await FilePicker.pickFiles();
+    final List<PlatformFile> files;
+    try {
+      files = await FilePicker.pickFiles();
+    } catch (_) {
+      return;
+    }
+    if (!mounted || files.isEmpty) return;
     await ref.read(storeProvider.notifier).sendFiles(widget.peerId, files.map((f) => f.path).whereType<String>());
-    _toBottom();
+    if (mounted) _toBottom();
   }
 
   Future<void> _clear() async {
@@ -102,7 +115,7 @@ class _ChatViewState extends ConsumerState<ChatView> {
       builder: (_) => ConfirmDialog(
           title: '清空聊天记录', message: '只清除本机显示的记录，不会影响对方设备，也不会删除已保存的文件。', confirmLabel: '清空', destructive: true),
     );
-    if (ok == true) await ref.read(storeProvider.notifier).clearConversation(widget.peerId);
+    if (ok == true && mounted) await ref.read(storeProvider.notifier).clearConversation(widget.peerId);
   }
 
   @override
@@ -228,17 +241,21 @@ class _ChatViewState extends ConsumerState<ChatView> {
 
     // PRD FILE-010: drop files anywhere on the conversation.
     return DropTarget(
+      enable: peer != null,
       onDragEntered: (_) => setState(() => _dragging = true),
       onDragExited: (_) => setState(() => _dragging = false),
       onDragDone: (d) {
         setState(() => _dragging = false);
+        if (peer == null) return;
         final store = ref.read(storeProvider.notifier);
         if (kIsWeb) {
           // Dropped files arrive as blob: URLs.
-          unawaited(Future.wait(d.files.map((f) => browserFileFromUrl(f.path, f.name))).then((files) => store.sendBrowserFiles(widget.peerId, files.whereType<BrowserFile>())));
+          unawaited(Future.wait(d.files.map((f) => browserFileFromUrl(f.path, f.name)))
+              .then((files) => store.sendBrowserFiles(widget.peerId, files.whereType<BrowserFile>()))
+              .catchError((_) {}));
           return;
         }
-        store.sendFiles(widget.peerId, d.files.map((f) => f.path));
+        unawaited(store.sendFiles(widget.peerId, d.files.map((f) => f.path)));
       },
       child: Stack(children: [
         body,
@@ -369,9 +386,9 @@ class _EmptyConversation extends StatelessWidget {
           Text('还没有消息。发送文字，或者把文件拖到这里。', style: Type.body.copyWith(color: c.text3)),
           const SizedBox(height: 14),
           Row(mainAxisSize: MainAxisSize.min, children: [
-            LButton(label: '发送文件', icon: LucideIcons.folderOpen, onPressed: onFile),
+            LButton(label: '发送文件', icon: LucideIcons.folderOpen, onPressed: p == null ? null : onFile),
             const SizedBox(width: 8),
-            LButton(label: '发送剪贴板', icon: LucideIcons.clipboardPaste, onPressed: onClipboard),
+            LButton(label: '发送剪贴板', icon: LucideIcons.clipboardPaste, onPressed: p == null ? null : onClipboard),
           ]),
         ]),
       ),

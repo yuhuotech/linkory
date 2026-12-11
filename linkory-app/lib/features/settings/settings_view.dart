@@ -55,10 +55,10 @@ class SettingsView extends ConsumerWidget {
       ScaffoldMessenger.of(context)
         ..clearSnackBars()
         ..showSnackBar(
-          const SnackBar(
-            content: Text('密码已修改，其他设备已退出登录'),
+          SnackBar(
+            content: const Text('密码已修改，其他设备已退出登录'),
             behavior: SnackBarBehavior.floating,
-            width: 360,
+            width: MediaQuery.sizeOf(context).width < 400 ? null : 360,
           ),
         );
     }
@@ -97,7 +97,7 @@ class SettingsView extends ConsumerWidget {
             children: [
               const LBadge('未登录'),
               const SizedBox(width: 8),
-              t('登录后才能与其他设备互联'),
+              Flexible(child: t('登录后才能与其他设备互联')),
             ],
           ),
         ),
@@ -161,10 +161,11 @@ class SettingsView extends ConsumerWidget {
       SettingsTab.general => [
         item(
           '外观',
-          Row(
-            mainAxisSize: MainAxisSize.min,
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
             children: [
-              for (final m in ThemeMode.values) ...[
+              for (final m in ThemeMode.values)
                 LButton(
                   label: switch (m) {
                     ThemeMode.system => '跟随系统',
@@ -177,8 +178,6 @@ class SettingsView extends ConsumerWidget {
                       : BtnVariant.neutral,
                   onPressed: () => ref.read(themeModeProvider.notifier).set(m),
                 ),
-                const SizedBox(width: 6),
-              ],
             ],
           ),
         ),
@@ -193,9 +192,11 @@ class SettingsView extends ConsumerWidget {
                     ref.read(storeProvider.notifier).setNotifyEnabled(v),
               ),
               const SizedBox(width: 10),
-              Text(
-                '应用在后台时弹出系统通知；窗口在前台但在看别的会话时显示顶部提示',
-                style: Type.body.copyWith(color: c.text2),
+              Flexible(
+                child: Text(
+                  '应用在后台时弹出系统通知；窗口在前台但在看别的会话时显示顶部提示',
+                  style: Type.body.copyWith(color: c.text2),
+                ),
               ),
             ],
           ),
@@ -213,9 +214,11 @@ class SettingsView extends ConsumerWidget {
                     : null,
               ),
               const SizedBox(width: 10),
-              Text(
-                st.notifyPreview ? '通知里显示消息内容' : '只提示「发来一条新消息」，不显示内容',
-                style: Type.body.copyWith(color: c.text2),
+              Flexible(
+                child: Text(
+                  st.notifyPreview ? '通知里显示消息内容' : '只提示「发来一条新消息」，不显示内容',
+                  style: Type.body.copyWith(color: c.text2),
+                ),
               ),
             ],
           ),
@@ -260,7 +263,7 @@ class SettingsView extends ConsumerWidget {
                 compact: true,
                 onPressed: () async {
                   final dir = await FilePicker.getDirectoryPath();
-                  if (dir != null) {
+                  if (dir != null && context.mounted) {
                     ref.read(storeProvider.notifier).setSaveDir(dir);
                   }
                 },
@@ -279,9 +282,11 @@ class SettingsView extends ConsumerWidget {
                     ref.read(storeProvider.notifier).setAutoAccept(v),
               ),
               const SizedBox(width: 10),
-              Text(
-                st.autoAccept ? '自动接收（收到文件邀请时直接开始接收）' : '每次手动确认后再接收',
-                style: Type.body.copyWith(color: c.text2),
+              Flexible(
+                child: Text(
+                  st.autoAccept ? '自动接收（收到文件邀请时直接开始接收）' : '每次手动确认后再接收',
+                  style: Type.body.copyWith(color: c.text2),
+                ),
               ),
             ],
           ),
@@ -289,14 +294,15 @@ class SettingsView extends ConsumerWidget {
         item('同名文件', t('自动重命名，不覆盖已有文件')),
         item(
           '传输方式',
-          Row(
-            mainAxisSize: MainAxisSize.min,
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
             children: [
               for (final m in const [
                 ('auto', '自动选择'),
                 ('lan', '仅局域网'),
                 ('relay', '仅公网中转'),
-              ]) ...[
+              ])
                 LButton(
                   label: m.$2,
                   compact: true,
@@ -306,8 +312,6 @@ class SettingsView extends ConsumerWidget {
                   onPressed: () =>
                       ref.read(storeProvider.notifier).setTransferMode(m.$1),
                 ),
-                const SizedBox(width: 6),
-              ],
             ],
           ),
         ),
@@ -380,7 +384,7 @@ class _ToggleState extends State<_Toggle> {
               },
       ),
       const SizedBox(width: 10),
-      Text(widget.label, style: Type.body.copyWith(color: context.c.text2)),
+      Flexible(child: Text(widget.label, style: Type.body.copyWith(color: context.c.text2))),
     ],
   );
 }
@@ -398,7 +402,16 @@ class _PasswordDialogState extends ConsumerState<_PasswordDialog> {
   String? _err;
   bool _busy = false;
 
+  @override
+  void dispose() {
+    _old.dispose();
+    _new.dispose();
+    _again.dispose();
+    super.dispose();
+  }
+
   Future<void> _submit() async {
+    if (_busy) return;
     if (_new.text != _again.text) return setState(() => _err = '两次输入的新密码不一致');
     if (_new.text.length < 8) return setState(() => _err = '新密码至少 8 位');
     setState(() {
@@ -411,10 +424,13 @@ class _PasswordDialogState extends ConsumerState<_PasswordDialog> {
           .changePassword(_old.text, _new.text);
       if (mounted) Navigator.pop(context, true);
     } on ApiException catch (e) {
-      setState(() {
-        _busy = false;
-        _err = e.code == 'invalid_credentials' ? '当前密码不正确' : e.message;
-      });
+      if (mounted) {
+        setState(() => _err = e.code == 'invalid_credentials' ? '当前密码不正确' : e.message);
+      }
+    } catch (_) {
+      if (mounted) setState(() => _err = '修改失败，请稍后重试');
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -476,14 +492,15 @@ class _CloseBehaviorPickerState extends State<_CloseBehaviorPicker> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
-          mainAxisSize: MainAxisSize.min,
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
           children: [
             for (final m in const [
               ('ask', '每次询问'),
               ('tray', '隐藏到托盘'),
               ('quit', '退出应用'),
-            ]) ...[
+            ])
               LButton(
                 label: m.$2,
                 compact: true,
@@ -495,8 +512,6 @@ class _CloseBehaviorPickerState extends State<_CloseBehaviorPicker> {
                         if (mounted) setState(() {});
                       },
               ),
-              const SizedBox(width: 6),
-            ],
           ],
         ),
         const SizedBox(height: 6),
