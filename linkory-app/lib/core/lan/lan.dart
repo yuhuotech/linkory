@@ -487,16 +487,6 @@ class LanListener {
 
       final acc = _Hash();
       await task.part.parent.create(recursive: true);
-      if (have > 0) {
-        final currentLen = await task.part.exists() ? await task.part.length() : -1;
-        if (currentLen < have) {
-          throw const FileSystemException('part file shrank during handshake');
-        }
-        await for (final ch in task.part.openRead(0, have)) {
-          acc.add(ch);
-        }
-      }
-
       final aead = await _Aead.derive(task.secret, ns, nr);
       final raf = await task.part.open(
         mode: have > 0 ? FileMode.append : FileMode.write,
@@ -505,6 +495,20 @@ class LanListener {
       var ended = false;
       try {
         if (have > 0) {
+          final currentLen = await raf.length();
+          if (currentLen < have) {
+            throw const FileSystemException('part file shrank during handshake');
+          }
+          await raf.setPosition(0);
+          var rem = have;
+          while (rem > 0) {
+            final chunk = await raf.read(min(1 << 20, rem));
+            if (chunk.isEmpty) {
+              throw const FileSystemException('part file shrank during handshake');
+            }
+            acc.add(chunk);
+            rem -= chunk.length;
+          }
           await raf.truncate(have);
           await raf.setPosition(have);
         }

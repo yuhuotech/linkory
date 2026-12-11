@@ -364,9 +364,10 @@ class AppStore extends Notifier<AppState> {
             Log.warn('lan', 'finalize rename failed: ${e.runtimeType}');
             return false;
           }
-          final ok = await _completeWithRetry(id, lan: true);
-          if (!ok) Log.warn('lan', 'complete report deferred until reconnect for $id');
-          return ok;
+          // File is verified on disk: ack the sender immediately and report completion asynchronously
+          // (reconcile on reconnect will retry if the server is temporarily unreachable).
+          unawaited(_completeWithRetry(id, lan: true));
+          return true;
         },
         onFailed: (id, {required corrupt}) {
           _lanBusy.remove(id);
@@ -449,6 +450,7 @@ class AppStore extends Notifier<AppState> {
     _webFiles.clear();
     _accepting.clear();
     _autoAccepting.clear();
+    _completing.clear();
     _sending.clear();
     _lanAccepted.clear();
     _lanBusy.clear();
@@ -548,6 +550,7 @@ class AppStore extends Notifier<AppState> {
       final server = (j['messages'] as List).map((e) => ChatMessage.fromServer(e, _self)).toList().reversed.toList();
       server.removeWhere((m) => _hiddenMsgs.contains(m.clientId));
       final byId = <String, ChatMessage>{for (final m in server) m.clientId: m};
+      final oldestServer = server.isEmpty ? null : server.first.createdAt;
       final extra = <ChatMessage>[];
       for (final local in state.messages[peer] ?? const <ChatMessage>[]) {
         if (_hiddenMsgs.contains(local.clientId)) continue;
@@ -556,11 +559,20 @@ class AppStore extends Notifier<AppState> {
           if (local.status == MsgStatus.delivered && fromServer.status != MsgStatus.delivered) {
             fromServer.status = MsgStatus.delivered;
           }
-        } else {
+        } else if (local.status == MsgStatus.sending ||
+            local.status == MsgStatus.failed ||
+            oldestServer == null ||
+            !local.createdAt.isBefore(oldestServer)) {
+          // Only keep unsent local messages or concurrent WS messages within/newer than the window,
+          // never older messages evicted past the 100-item history limit.
           extra.add(local);
         }
       }
-      _setMsgs(peer, [...server, ...extra]);
+      final merged = [...server, ...extra];
+      if (extra.any((m) => m.status != MsgStatus.sending && m.status != MsgStatus.failed)) {
+        merged.sort((a, b) => a.createdAt.compareTo(b.createdAt));
+      }
+      _setMsgs(peer, merged);
     } on ApiException catch (e) {
       if (_disposed || epoch != _epoch) return;
       state = state.copyWith(error: e.message);
@@ -948,6 +960,7 @@ class AppStore extends Notifier<AppState> {
   void _clearTaskFlags(String id) {
     _accepting.remove(id);
     _autoAccepting.remove(id);
+    _completing.remove(id);
     _lanAccepted.remove(id);
     _lanBusy.remove(id);
     _lanDone.remove(id);
@@ -1047,6 +1060,12 @@ class AppStore extends Notifier<AppState> {
   /// disconnect or half-open connection, once loadTransfers() pulls the authoritative server state.
   void _reconcileTransfer(Transfer t) {
     if (_hiddenTasks.contains(t.id)) return;
+    if (t.receiver == _self && t.active && _savedPaths.containsKey(t.id)) {
+      // Verified copy is already on disk (relay VERIFYING or LAN ACCEPTED/TRANSFERRING): retry completion only.
+      _lanDone.add(t.id);
+      unawaited(_completeWithRetry(t.id, lan: t.status != 'VERIFYING'));
+      return;
+    }
     if (t.status == 'WAITING_ACCEPT' && t.receiver == _self) {
       if (state.autoAccept && !kIsWeb) {
         unawaited(_autoAccept(t));
@@ -1064,15 +1083,12 @@ class AppStore extends Notifier<AppState> {
       } else if (t.sender == _self) {
         unawaited(_startSend(t));
       }
-      return;
-    }
-    if (t.status == 'VERIFYING' && t.receiver == _self && _savedPaths.containsKey(t.id)) {
-      unawaited(_completeWithRetry(t.id, lan: t.mode == 'lan'));
     }
   }
 
   final Set<String> _accepting = {};
   final Set<String> _autoAccepting = {};
+  final Set<String> _completing = {};
   final Set<String> _sending = {};
   final Set<String> _offeredAlerted = {};
   int _epoch = 0;
@@ -1232,21 +1248,29 @@ class AppStore extends Notifier<AppState> {
   Future<void> _upload(Transfer t) async {
     final path = _localPaths[t.id];
     if (path == null || _active.containsKey(t.id)) return;
+    _Handle? handle;
     try {
-      final res = await relayUpload(_api, t, path, (cancel) => _active[t.id] = _Handle(cancel));
+      final res = await relayUpload(_api, t, path, (cancel) {
+        handle = _Handle(cancel);
+        _active[t.id] = handle!;
+      });
       if (res == RelayUploadStatus.fileError) {
         if (!_disposed) state = state.copyWith(error: '源文件无法读取，传输已取消');
         await cancel(t);
       }
     } finally {
-      _active.remove(t.id);
+      if (handle != null && identical(_active[t.id], handle)) _active.remove(t.id);
     }
   }
 
   Future<void> _download(Transfer t) async {
     if (!t.active || _lanBusy.contains(t.id) || _lanDone.contains(t.id) || _active.containsKey(t.id)) return;
+    _Handle? handle;
     try {
-      final r = await relayDownload(_api, t, Directory(state.saveDir), (cancel) => _active[t.id] = _Handle(cancel));
+      final r = await relayDownload(_api, t, Directory(state.saveDir), (cancel) {
+        handle = _Handle(cancel);
+        _active[t.id] = handle!;
+      });
       if (r.status == DownloadStatus.saved) {
         _savedPaths[t.id] = r.path!;
         _transfer(t.id)?.savedPath = r.path;
@@ -1254,54 +1278,70 @@ class AppStore extends Notifier<AppState> {
       }
       await _finishDownload(t, r);
     } finally {
-      _active.remove(t.id);
+      if (handle != null && identical(_active[t.id], handle)) _active.remove(t.id);
     }
   }
 
   Future<void> _uploadWeb(Transfer t) async {
     final f = _webFiles[t.id];
     if (f == null) return;
+    _Handle? handle;
     try {
-      await webUpload(_api, t, f, (cancel) => _active[t.id] = _Handle(cancel));
+      await webUpload(_api, t, f, (cancel) {
+        handle = _Handle(cancel);
+        _active[t.id] = handle!;
+      });
     } finally {
-      _active.remove(t.id);
+      if (handle != null && identical(_active[t.id], handle)) _active.remove(t.id);
     }
   }
 
   Future<void> _downloadWeb(Transfer t) async {
     final target = _webTargets.remove(t.id);
     if (target == null) return;
+    _Handle? handle;
     try {
-      await _finishDownload(t, await webDownload(_api, t, target, (cancel) => _active[t.id] = _Handle(cancel)));
+      await _finishDownload(
+        t,
+        await webDownload(_api, t, target, (cancel) {
+          handle = _Handle(cancel);
+          _active[t.id] = handle!;
+        }),
+      );
     } finally {
-      _active.remove(t.id);
+      if (handle != null && identical(_active[t.id], handle)) _active.remove(t.id);
     }
   }
 
   Future<bool> _completeWithRetry(String id, {bool lan = false}) async {
+    if (!_completing.add(id)) return false;
     final epoch = _epoch;
-    for (var attempt = 0; attempt < 3; attempt++) {
-      if (_disposed || epoch != _epoch) return false;
-      try {
-        final j = await _api.request('POST', '/transfers/$id/complete', body: lan ? {'via': 'lan'} : null);
-        if (!_disposed && epoch == _epoch && j is Map<String, dynamic>) {
-          _addTransfer(Transfer.fromJson(j));
+    try {
+      for (var attempt = 0; attempt < 3; attempt++) {
+        if (_disposed || epoch != _epoch) return false;
+        try {
+          final j = await _api.request('POST', '/transfers/$id/complete', body: lan ? {'via': 'lan'} : null);
+          if (!_disposed && epoch == _epoch && j is Map<String, dynamic>) {
+            _addTransfer(Transfer.fromJson(j));
+          }
+          return true;
+        } on ApiException catch (e) {
+          if (e.status >= 400 && e.status < 500) {
+            Log.warn('transfer', 'complete stopped status=${e.status} code=${e.code}');
+            return false;
+          }
+          Log.warn('transfer', 'complete attempt ${attempt + 1} failed: ${e.code}');
+        } catch (e) {
+          Log.warn('transfer', 'complete attempt ${attempt + 1} failed: ${e.runtimeType}');
         }
-        return true;
-      } on ApiException catch (e) {
-        if (e.status >= 400 && e.status < 500) {
-          Log.warn('transfer', 'complete stopped status=${e.status} code=${e.code}');
-          return false;
+        if (attempt < 2) {
+          await Future<void>.delayed(Duration(seconds: attempt + 1));
         }
-        Log.warn('transfer', 'complete attempt ${attempt + 1} failed: ${e.code}');
-      } catch (e) {
-        Log.warn('transfer', 'complete attempt ${attempt + 1} failed: ${e.runtimeType}');
       }
-      if (attempt < 2) {
-        await Future<void>.delayed(Duration(seconds: attempt + 1));
-      }
+      return false;
+    } finally {
+      _completing.remove(id);
     }
-    return false;
   }
 
   /// Tells the server how a download ended: complete on success, FAILED with a reason when it was our

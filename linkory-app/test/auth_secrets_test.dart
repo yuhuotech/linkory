@@ -320,5 +320,89 @@ void main() {
       expect(attempts, 2);
       expect(receivedBytes, data.length);
     });
+
+    test('large upload recovers immediately when raw TCP server writes 401 and destroys socket without reading body', () async {
+      // Simulates Go net/http middleware returning 401 without draining a multi-MB PUT body.
+      final data = List<int>.generate(4 * 1024 * 1024, (i) => (i * 29) & 0xff);
+      final sum = sha256.convert(data).toString();
+      final src = File('${tmp.path}/big_raw.bin')..writeAsBytesSync(data);
+      var putAttempts = 0;
+      var receivedBytes = 0;
+
+      final rawServer = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(rawServer.close);
+      rawServer.listen((sock) async {
+        try {
+          final headerBytes = <int>[];
+          var headerEnd = -1;
+          var contentLength = 0;
+          var method = '';
+          var path = '';
+          var auth = '';
+          var bodyRead = 0;
+          await for (final chunk in sock) {
+            if (headerEnd < 0) {
+              headerBytes.addAll(chunk);
+              final text = latin1.decode(headerBytes);
+              final idx = text.indexOf('\r\n\r\n');
+              if (idx < 0) continue;
+              headerEnd = idx + 4;
+              final lines = text.substring(0, idx).split('\r\n');
+              final parts = lines.first.split(' ');
+              method = parts[0];
+              path = parts[1];
+              for (final line in lines.skip(1)) {
+                final lower = line.toLowerCase();
+                if (lower.startsWith('authorization:')) auth = line.substring(14).trim();
+                if (lower.startsWith('content-length:')) contentLength = int.tryParse(line.substring(15).trim()) ?? 0;
+              }
+              bodyRead = headerBytes.length - headerEnd;
+              if (method == 'PUT' && path == '/api/v1/transfers/t-raw401/data') {
+                putAttempts++;
+                if (auth != 'Bearer fresh-raw') {
+                  sock.write('HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+                  await sock.flush();
+                  sock.destroy(); // close immediately without draining the 4 MiB body
+                  return;
+                }
+              }
+            } else {
+              bodyRead += chunk.length;
+            }
+            if (bodyRead >= contentLength) break;
+          }
+          if (method == 'POST' && path == '/api/v1/auth/refresh') {
+            final body = jsonEncode({'access_token': 'fresh-raw', 'refresh_token': 'ref2'});
+            sock.write('HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body');
+            await sock.flush();
+            await sock.close();
+          } else if (method == 'PUT' && path == '/api/v1/transfers/t-raw401/data') {
+            receivedBytes = bodyRead;
+            sock.write('HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+            await sock.flush();
+            await sock.close();
+          }
+        } catch (_) {
+          sock.destroy();
+        }
+      });
+
+      final api = ApiClient(baseUrl: 'http://127.0.0.1:${rawServer.port}', tokens: Tokens('stale-raw', 'ref1'));
+      final task = Transfer(
+        id: 't-raw401',
+        sender: 'mac',
+        receiver: 'win',
+        fileName: 'big_raw.bin',
+        size: data.length,
+        status: 'ACCEPTED',
+        createdAt: DateTime.now(),
+        sha256: sum,
+      );
+
+      final status = await relayUpload(api, task, src.path, (_) {});
+      expect(status, RelayUploadStatus.ok);
+      expect(putAttempts, 2);
+      expect(receivedBytes, data.length);
+    });
   });
 }

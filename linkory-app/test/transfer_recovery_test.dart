@@ -587,4 +587,130 @@ void main() {
     final msgs = c.read(storeProvider).messages['win'] ?? const [];
     expect(msgs.map((m) => m.clientId), containsAll(['c1', 'c2']));
   });
+
+  test('loadHistory does not append evicted older messages to the bottom of the chat', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(server.close);
+    server.listen((req) async {
+      if (req.method == 'GET' && req.uri.path == '/api/v1/messages') {
+        req.response
+          ..statusCode = 200
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode({
+            'messages': [
+              {
+                'id': 'm-new',
+                'client_msg_id': 'c-new',
+                'from_device_id': 'win',
+                'to_device_id': 'mac',
+                'type': 'text',
+                'content': 'newest',
+                'created_at': '2026-10-09T10:10:00Z',
+              },
+              {
+                'id': 'm-mid',
+                'client_msg_id': 'c-mid',
+                'from_device_id': 'win',
+                'to_device_id': 'mac',
+                'type': 'text',
+                'content': 'middle',
+                'created_at': '2026-10-09T10:05:00Z',
+              },
+            ],
+          }));
+        await req.response.close();
+        return;
+      }
+      req.response.statusCode = 404;
+      await req.response.close();
+    });
+
+    SharedPreferences.setMockInitialValues({
+      'device_id': 'mac',
+      'username': 'u',
+      'server_url': 'http://127.0.0.1:${server.port}',
+      'save_dir': tmp.path,
+    });
+    final prefs = await SharedPreferences.getInstance();
+    final c = ProviderContainer(overrides: [
+      prefsProvider.overrideWithValue(prefs),
+      secretsProvider.overrideWithValue(Secrets.memory({'access': 'tok', 'refresh': 'ref'})),
+    ]);
+    addTearDown(c.dispose);
+    c.read(sessionProvider.notifier).restoreTokens(c.read(apiProvider));
+    final store = c.read(storeProvider.notifier);
+
+    // Pre-populate an older message outside the latest server window.
+    store.debugEvent('message.receive', {
+      'id': 'm-old',
+      'client_msg_id': 'c-old',
+      'from_device_id': 'win',
+      'to_device_id': 'mac',
+      'type': 'text',
+      'content': 'evicted-old',
+      'created_at': '2026-10-09T09:00:00Z',
+    });
+
+    await store.loadHistory('win');
+    final msgs = c.read(storeProvider).messages['win'] ?? const [];
+    expect(msgs.map((m) => m.clientId).toList(), ['c-mid', 'c-new']);
+  });
+
+  test('loadTransfers completes an active LAN task whose verified file is already saved on disk', () async {
+    final completeBody = Completer<Map<String, dynamic>>();
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(server.close);
+    server.listen((req) async {
+      final path = req.uri.path;
+      if (req.method == 'GET' && path == '/api/v1/transfers') {
+        req.response
+          ..statusCode = 200
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode({
+            'transfers': [
+              {
+                ...taskJson(id: 't-lan-done', sender: 'mac', receiver: 'win', name: 'done.bin', size: 10, sum: '0' * 64, status: 'TRANSFERRING'),
+                'mode': 'lan',
+              },
+            ],
+          }));
+        await req.response.close();
+        return;
+      }
+      if (req.method == 'POST' && path == '/api/v1/transfers/t-lan-done/complete') {
+        final raw = await utf8.decoder.bind(req).join();
+        if (!completeBody.isCompleted) {
+          completeBody.complete(jsonDecode(raw) as Map<String, dynamic>);
+        }
+        req.response
+          ..statusCode = 200
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode(taskJson(id: 't-lan-done', sender: 'mac', receiver: 'win', name: 'done.bin', size: 10, sum: '0' * 64, status: 'COMPLETED')));
+        await req.response.close();
+        return;
+      }
+      req.response.statusCode = 404;
+      await req.response.close();
+    });
+
+    SharedPreferences.setMockInitialValues({
+      'device_id': 'win',
+      'username': 'u',
+      'server_url': 'http://127.0.0.1:${server.port}',
+      'save_dir': tmp.path,
+      'saved_paths': jsonEncode({'t-lan-done': '${tmp.path}/done.bin'}),
+    });
+    final prefs = await SharedPreferences.getInstance();
+    final c = ProviderContainer(overrides: [
+      prefsProvider.overrideWithValue(prefs),
+      secretsProvider.overrideWithValue(Secrets.memory({'access': 'tok', 'refresh': 'ref'})),
+    ]);
+    addTearDown(c.dispose);
+    c.read(sessionProvider.notifier).restoreTokens(c.read(apiProvider));
+
+    await c.read(storeProvider.notifier).loadTransfers();
+    final body = await completeBody.future.timeout(const Duration(seconds: 5));
+    expect(body['via'], 'lan');
+    await until(() => c.read(storeProvider).transfers.single.status == 'COMPLETED', what: 'status completed');
+  });
 }

@@ -128,10 +128,11 @@ Future<RelayUploadStatus> relayUpload(ApiClient api, Transfer t, String path, On
       } on FileSystemException {
         rethrow;
       } catch (_) {
-        // When the server rejects early (e.g. 401/408) and closes the connection mid-upload,
-        // req.done often still carries the HTTP status so we can refresh or retry cleanly.
+        if (scope.cancelled) rethrow;
+        // When the server rejects early (e.g. 401/408) and closes the socket mid-upload,
+        // calling req.close() finishes the request sink so we immediately read the HTTP status.
         try {
-          res = await req.done.timeout(const Duration(seconds: 2));
+          res = await req.close().timeout(const Duration(seconds: 2));
         } catch (_) {}
         if (res == null) rethrow;
       }
@@ -153,6 +154,12 @@ Future<RelayUploadStatus> relayUpload(ApiClient api, Transfer t, String path, On
       return RelayUploadStatus.fileError;
     } catch (e) {
       if (scope.cancelled) return RelayUploadStatus.aborted;
+      // An early 401 from Go's HTTP server on a large PUT closes the TCP connection with RST
+      // before the client reads the 401 headers, surfacing as SocketException/HttpException.
+      if (!refreshed) {
+        refreshed = true;
+        if (await api.refreshToken()) continue;
+      }
       if (retries < _maxRelayRetries && await scope.pause(_relayRetryDelay)) {
         retries++;
         continue;

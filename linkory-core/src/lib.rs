@@ -157,7 +157,7 @@ pub fn send(
     let mut buf = vec![0u8; CHUNK];
     let mut frame = Vec::with_capacity(1 + CHUNK + 16);
     while sent < len {
-        let want_bytes = CHUNK.min((len - sent) as usize);
+        let want_bytes = (len - sent).min(CHUNK as u64) as usize;
         let n = f.read(&mut buf[..want_bytes])?;
         if n == 0 {
             return Err(err("file shrank"));

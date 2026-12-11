@@ -139,8 +139,8 @@ class SessionController extends Notifier<SessionState> {
   }
 
   Future<void> _saveTokens(Tokens t) async {
-    await _sec.set('access', t.access);
-    await _sec.set('refresh', t.refresh);
+    if (!identical(ref.read(apiProvider).tokens, t)) return;
+    await Future.wait([_sec.set('access', t.access), _sec.set('refresh', t.refresh)]);
   }
 
   String _norm(String s) {
