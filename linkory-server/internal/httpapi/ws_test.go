@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -314,6 +315,26 @@ func TestConcurrentMessageIdempotencyAndConversationCreation(t *testing.T) {
 			} else if id != firstID {
 				t.Fatalf("mismatched deduplicated message IDs: %s vs %s", id, firstID)
 			}
+		}
+	}
+
+	// Concurrent direct Store.Save calls with distinct client_msg_ids on the same conversation must
+	// not hit InnoDB S->X lock-upgrade deadlocks (MySQL error 1213).
+	startDistinct := make(chan struct{})
+	distinctErrs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		i := i
+		go func() {
+			<-startDistinct
+			cid := uuid.NewString()
+			_, _, err := store.Save(context.Background(), uid, aid, bid, cid, "text", fmt.Sprintf("burst-%d", i))
+			distinctErrs <- err
+		}()
+	}
+	close(startDistinct)
+	for i := 0; i < 8; i++ {
+		if err := <-distinctErrs; err != nil {
+			t.Fatalf("concurrent distinct Save on same conversation failed: %v", err)
 		}
 	}
 
