@@ -40,9 +40,11 @@ type relay struct {
 	pw              *io.PipeWriter
 	senderIn        chan struct{}
 	receiverIn      chan struct{}
+	aborted         chan struct{}
 	done            int
 	senderClaimed   bool
 	receiverClaimed bool
+	closed          bool
 }
 
 // RelayedBytes counts file bytes that passed through the relay since start (for /metrics).
@@ -146,6 +148,9 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 		apiutil.Fail(w, err)
 		return
 	}
+	for _, t := range ts {
+		h.decorate(t)
+	}
 	apiutil.JSON(w, 200, map[string]any{"transfers": ts})
 }
 
@@ -181,16 +186,29 @@ func (h *Handler) actMode(w http.ResponseWriter, r *http.Request, role, to, even
 		return
 	}
 	if !ok {
-		cur, _ := h.Svc.Get(r.Context(), t.ID, p.DeviceID)
+		cur, cerr := h.Svc.Get(r.Context(), t.ID, p.DeviceID)
+		if cerr != nil {
+			apiutil.Fail(w, apiutil.Err(409, "invalid_state", "transition not allowed"))
+			return
+		}
 		apiutil.Fail(w, apiutil.Err(409, "invalid_state", "task is "+cur.Status+", transition not allowed"))
 		return
 	}
+	ctx := context.WithoutCancel(r.Context())
 	if mode != "" {
-		h.Svc.SetMode(r.Context(), t.ID, mode)
+		h.Svc.SetMode(ctx, t.ID, mode)
 	}
-	t, _ = h.Svc.Get(r.Context(), t.ID, p.DeviceID)
-	if to == Cancelled || to == Failed {
+	if to == Cancelled || to == Failed || (to == Completed && mode == "lan") {
 		h.abort(t.ID)
+	}
+	if cur, gerr := h.Svc.Get(ctx, t.ID, p.DeviceID); gerr == nil {
+		t = cur
+	} else {
+		t.Status = to
+		t.Error = errMsg
+		if mode != "" {
+			t.Mode = mode
+		}
 	}
 	h.notifyBoth(t, event)
 	apiutil.JSON(w, 200, h.decorate(t))
@@ -216,7 +234,6 @@ func (h *Handler) complete(w http.ResponseWriter, r *http.Request) {
 	_ = apiutil.Decode(r, &req)
 	if req.Via == "lan" {
 		h.actMode(w, r, "receiver", Completed, "transfer.complete", "", "lan", Accepted, Transferring)
-		h.abort(r.PathValue("id"))
 		return
 	}
 	h.act(w, r, "receiver", Completed, "transfer.complete", "", Verifying)
@@ -235,8 +252,8 @@ func (h *Handler) fail(w http.ResponseWriter, r *http.Request) {
 		Reason string `json:"reason"`
 	}
 	_ = apiutil.Decode(r, &req)
-	if len(req.Reason) > 200 {
-		req.Reason = req.Reason[:200]
+	if rs := []rune(req.Reason); len(rs) > 200 {
+		req.Reason = string(rs[:200])
 	}
 	h.act(w, r, "receiver", Failed, "transfer.fail", "receiver: "+req.Reason, Accepted, Transferring, Verifying)
 }
@@ -245,6 +262,10 @@ func (h *Handler) abort(id string) {
 	h.mu.Lock()
 	rl := h.relays[id]
 	delete(h.relays, id)
+	if rl != nil && !rl.closed {
+		rl.closed = true
+		close(rl.aborted)
+	}
 	h.mu.Unlock()
 	if rl != nil {
 		rl.pr.CloseWithError(errCancelled)
@@ -252,36 +273,31 @@ func (h *Handler) abort(id string) {
 	}
 }
 
-func (h *Handler) relayFor(id string) *relay {
+// attach atomically looks up (or creates) an active relay and claims the caller's side.
+// Returns (nil, false) only when the same side is already attached to an active relay.
+func (h *Handler) attach(id string, sender bool) (*relay, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	rl := h.relays[id]
-	if rl == nil {
+	if rl == nil || rl.closed {
 		pr, pw := io.Pipe()
-		rl = &relay{pr: pr, pw: pw, senderIn: make(chan struct{}), receiverIn: make(chan struct{})}
+		rl = &relay{pr: pr, pw: pw, senderIn: make(chan struct{}), receiverIn: make(chan struct{}), aborted: make(chan struct{})}
 		h.relays[id] = rl
 	}
-	return rl
-}
-
-// claim marks a side as attached; false if that side was already attached (no resume in V1.0).
-func (h *Handler) claim(rl *relay, sender bool) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	if sender {
 		if rl.senderClaimed {
-			return false
+			return nil, false
 		}
 		rl.senderClaimed = true
 		close(rl.senderIn)
-		return true
+		return rl, true
 	}
 	if rl.receiverClaimed {
-		return false
+		return nil, false
 	}
 	rl.receiverClaimed = true
 	close(rl.receiverIn)
-	return true
+	return rl, true
 }
 
 type countWriter struct {
@@ -328,14 +344,17 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rl := h.relayFor(t.ID)
-	if !h.claim(rl, true) {
+	rl, claimed := h.attach(t.ID, true)
+	if !claimed {
 		apiutil.Fail(w, apiutil.Err(409, "already_attached", "sender already attached"))
 		return
 	}
 	defer h.finish(t.ID, rl)
 	select {
 	case <-rl.receiverIn:
+	case <-rl.aborted:
+		apiutil.Fail(w, apiutil.Err(409, "invalid_state", "transfer was cancelled"))
+		return
 	case <-time.After(peerWait):
 		h.release(t.ID, rl)
 		apiutil.Fail(w, apiutil.Err(408, "peer_timeout", "receiver did not start downloading; retry"))
@@ -344,11 +363,25 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 		h.release(t.ID, rl)
 		return
 	}
-	if ok, _ := h.Svc.Transition(r.Context(), t.ID, Transferring, "", Accepted); ok {
-		cur, _ := h.Svc.Get(r.Context(), t.ID, t.Sender)
-		h.notifyBoth(cur, "transfer.start")
-	} else if t.Mode != "relay" {
-		h.Svc.SetMode(r.Context(), t.ID, "relay") // direct path was abandoned; the relay carries the file
+	pipeDone := false
+	defer func() {
+		if !pipeDone {
+			rl.pw.CloseWithError(errCancelled)
+		}
+	}()
+	moved, active, err := h.Svc.StartRelay(r.Context(), t.ID)
+	if err != nil {
+		apiutil.Fail(w, err)
+		return
+	}
+	if !active {
+		apiutil.Fail(w, apiutil.Err(409, "invalid_state", "transfer is no longer active"))
+		return
+	}
+	if moved {
+		if cur, gerr := h.Svc.Get(context.WithoutCancel(r.Context()), t.ID, t.Sender); gerr == nil {
+			h.notifyBoth(cur, "transfer.start")
+		}
 	}
 
 	hasher := sha256.New()
@@ -363,10 +396,12 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 
 	fail := func(msg string) {
 		if ok, _ := h.Svc.Transition(ctx, t.ID, Failed, msg, Accepted, Transferring); ok {
-			cur, _ := h.Svc.Get(ctx, t.ID, t.Sender)
-			h.notifyBoth(cur, "transfer.fail")
+			if cur, gerr := h.Svc.Get(ctx, t.ID, t.Sender); gerr == nil {
+				h.notifyBoth(cur, "transfer.fail")
+			}
 		}
 		rl.pw.CloseWithError(errors.New(msg))
+		pipeDone = true
 		apiutil.Fail(w, apiutil.Err(502, "transfer_failed", msg))
 	}
 	switch {
@@ -380,10 +415,12 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 		// Move to VERIFYING before releasing EOF to the receiver, so its /complete cannot race ahead.
 		if ok, _ := h.Svc.Transition(ctx, t.ID, Verifying, "", Transferring); !ok {
 			rl.pw.CloseWithError(errCancelled)
+			pipeDone = true
 			apiutil.Fail(w, apiutil.Err(409, "invalid_state", "transfer was cancelled"))
 			return
 		}
 		rl.pw.Close()
+		pipeDone = true
 		apiutil.JSON(w, 200, map[string]any{"status": Verifying, "bytes": cw.n})
 	}
 }
@@ -394,14 +431,17 @@ func (h *Handler) download(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rl := h.relayFor(t.ID)
-	if !h.claim(rl, false) {
+	rl, claimed := h.attach(t.ID, false)
+	if !claimed {
 		apiutil.Fail(w, apiutil.Err(409, "already_attached", "receiver already attached"))
 		return
 	}
 	defer h.finish(t.ID, rl)
 	select {
 	case <-rl.senderIn:
+	case <-rl.aborted:
+		apiutil.Fail(w, apiutil.Err(409, "invalid_state", "transfer was cancelled"))
+		return
 	case <-time.After(peerWait):
 		h.release(t.ID, rl)
 		apiutil.Fail(w, apiutil.Err(408, "peer_timeout", "sender did not start uploading; retry"))
@@ -418,13 +458,20 @@ func (h *Handler) download(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// release lets a side that timed out waiting for its peer try again.
+// release lets a side that timed out waiting for its peer try again, and unblocks a peer that
+// claimed the same relay right before we detached.
 func (h *Handler) release(id string, rl *relay) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.relays[id] == rl {
 		delete(h.relays, id)
 	}
+	if !rl.closed {
+		rl.closed = true
+		close(rl.aborted)
+	}
+	h.mu.Unlock()
+	rl.pr.CloseWithError(errCancelled)
+	rl.pw.CloseWithError(errCancelled)
 }
 
 // finish drops the relay once both sides are done with it.

@@ -132,11 +132,20 @@ func (s *Service) Create(ctx context.Context, userID uint64, sender, receiver, n
 	defer tx.Rollback()
 	var liveUser uint64
 	if e := tx.QueryRowContext(ctx, `SELECT id FROM users WHERE id=? AND disabled_at IS NULL FOR SHARE`, userID).Scan(&liveUser); e != nil {
-		return nil, apiutil.ErrForbidden
+		if errors.Is(e, sql.ErrNoRows) {
+			return nil, apiutil.ErrForbidden
+		}
+		return nil, e
 	}
 	var owner uint64
-	err = s.DB.QueryRowContext(ctx, `SELECT user_id FROM devices WHERE id=? AND revoked_at IS NULL`, receiver).Scan(&owner)
-	if err != nil || owner != userID {
+	err = tx.QueryRowContext(ctx, `SELECT user_id FROM devices WHERE id=? AND revoked_at IS NULL`, receiver).Scan(&owner)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, apiutil.ErrNotFound
+		}
+		return nil, err
+	}
+	if owner != userID {
 		return nil, apiutil.ErrNotFound
 	}
 	if !receiverOnline { // PRD 4.8: offline files are not supported in V1.0
@@ -178,6 +187,30 @@ func (s *Service) SetMode(ctx context.Context, id, mode string) {
 	_, _ = s.DB.ExecContext(ctx, `UPDATE transfer_tasks SET mode=? WHERE id=?`, mode, id)
 }
 
+// StartRelay atomically confirms the task is still active (ACCEPTED or TRANSFERRING), promotes
+// ACCEPTED -> TRANSFERRING, and ensures mode='relay'. Returns (movedFromAccepted, ok, err).
+func (s *Service) StartRelay(ctx context.Context, id string) (bool, bool, error) {
+	res, err := s.DB.ExecContext(ctx, `UPDATE transfer_tasks SET status=?, mode='relay', error='' WHERE id=? AND status=?`, Transferring, id, Accepted)
+	if err != nil {
+		return false, false, err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return true, true, nil
+	}
+	// Already TRANSFERRING (e.g. direct path started then fell back to relay): keep active and mark relay.
+	if _, err := s.DB.ExecContext(ctx, `UPDATE transfer_tasks SET mode='relay' WHERE id=? AND status=?`, id, Transferring); err != nil {
+		return false, false, err
+	}
+	var status string
+	if err := s.DB.QueryRowContext(ctx, `SELECT status FROM transfer_tasks WHERE id=?`, id).Scan(&status); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, false, nil
+		}
+		return false, false, err
+	}
+	return false, status == Transferring, nil
+}
+
 // Sweep expires tasks nobody acted on and fails transfers that stalled (e.g. server restart).
 func (s *Service) Sweep(ctx context.Context) []*Task {
 	now := time.Now().UTC()
@@ -205,6 +238,7 @@ func (s *Service) Sweep(ctx context.Context) []*Task {
 		for _, t := range ts {
 			if ok, _ := s.Transition(ctx, t.ID, r.to, "timeout", r.from); ok {
 				t.Status = r.to
+				t.Error = "timeout"
 				changed = append(changed, t)
 			}
 		}

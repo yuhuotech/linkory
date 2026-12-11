@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -202,6 +203,15 @@ func TestLANNegotiation(t *testing.T) {
 	if ev := wa.expect("transfer.accept"); ev["receiver_lan"] == nil {
 		t.Fatalf("sender must learn the receiver endpoint on accept: %v", ev)
 	}
+	// GET /transfers must also carry receiver_lan so a reconnecting sender can still use LAN.
+	if code, list := call(h, "GET", "/api/v1/transfers", aTok, nil); code != 200 {
+		t.Fatalf("list: %d %v", code, list)
+	} else {
+		items := list["transfers"].([]any)
+		if len(items) != 1 || items[0].(map[string]any)["receiver_lan"] == nil {
+			t.Fatalf("list missing receiver_lan: %v", items)
+		}
+	}
 	if resp, _ := do(t, "POST", base+"/complete", aTok, bytes.NewReader([]byte(`{"via":"lan"}`))); resp.StatusCode != 403 {
 		t.Fatalf("sender complete: %d", resp.StatusCode)
 	}
@@ -219,5 +229,132 @@ func TestLANNegotiation(t *testing.T) {
 	}
 	if ev := wa.expect("transfer.complete"); ev["mode"] != "lan" || ev["status"] != "COMPLETED" {
 		t.Fatalf("complete event: %v", ev)
+	}
+}
+
+func TestRelayRetryAfterReceiverDetach(t *testing.T) {
+	h := setup(t)
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	call(h, "POST", "/api/v1/auth/register", "", map[string]any{"username": "retryuser", "password": "password123"})
+	a, b := login(t, h, "retryuser", "mac"), login(t, h, "retryuser", "win")
+	aTok, bTok := a["access_token"].(string), b["access_token"].(string)
+	bID := b["device_id"].(string)
+	wb, wa := dial(t, srv, bTok), dial(t, srv, aTok)
+	wa.expect("presence.snapshot")
+
+	data := []byte("retry payload after receiver detached")
+	code, task := call(h, "POST", "/api/v1/transfers", aTok, map[string]any{"to_device_id": bID, "file_name": "r.txt", "size": len(data), "sha256": hexSum(data)})
+	if code != 201 {
+		t.Fatalf("create: %d %v", code, task)
+	}
+	wb.expect("transfer.offer")
+	base := srv.URL + "/api/v1/transfers/" + task["id"].(string)
+	if resp, _ := do(t, "POST", base+"/accept", bTok, nil); resp.StatusCode != 200 {
+		t.Fatalf("accept: %d", resp.StatusCode)
+	}
+	wa.expect("transfer.accept")
+
+	// Receiver attaches to GET /data and cancels before the sender arrives; relay must be released cleanly.
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", base+"/data", nil)
+	req.Header.Set("Authorization", "Bearer "+bTok)
+	_, _ = http.DefaultClient.Do(req)
+	time.Sleep(50 * time.Millisecond)
+
+	// Both sides retry and complete the relay transfer.
+	type res struct {
+		resp *http.Response
+		body []byte
+	}
+	up, down := make(chan res, 1), make(chan res, 1)
+	go func() { r, bd := do(t, "PUT", base+"/data", aTok, bytes.NewReader(data)); up <- res{r, bd} }()
+	go func() { r, bd := do(t, "GET", base+"/data", bTok, nil); down <- res{r, bd} }()
+	u, d := <-up, <-down
+	if u.resp.StatusCode != 200 || d.resp.StatusCode != 200 || !bytes.Equal(d.body, data) {
+		t.Fatalf("retry relay failed: up=%d down=%d body=%q", u.resp.StatusCode, d.resp.StatusCode, d.body)
+	}
+}
+
+func TestTransferUnauthorizedCompleteCancelWakeAndUTF8Fail(t *testing.T) {
+	h := setup(t)
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	for _, u := range []string{"tr1", "tr2"} {
+		call(h, "POST", "/api/v1/auth/register", "", map[string]any{"username": u, "password": "password123"})
+	}
+	a, b, x := login(t, h, "tr1", "mac"), login(t, h, "tr1", "win"), login(t, h, "tr2", "other")
+	aTok, bTok, xTok := a["access_token"].(string), b["access_token"].(string), x["access_token"].(string)
+	bID := b["device_id"].(string)
+	wb, wa := dial(t, srv, bTok), dial(t, srv, aTok)
+	wa.expect("presence.snapshot")
+
+	// 1. Unauthorized POST /complete {"via":"lan"} must NOT abort an active relay waiting for peer.
+	data := []byte("must survive unauthorized lan complete")
+	_, t1 := call(h, "POST", "/api/v1/transfers", aTok, map[string]any{"to_device_id": bID, "file_name": "safe.txt", "size": len(data), "sha256": hexSum(data)})
+	wb.expect("transfer.offer")
+	base1 := srv.URL + "/api/v1/transfers/" + t1["id"].(string)
+	do(t, "POST", base1+"/accept", bTok, nil)
+	wa.expect("transfer.accept")
+
+	downCh := make(chan struct {
+		code int
+		body []byte
+	}, 1)
+	go func() {
+		r, bd := do(t, "GET", base1+"/data", bTok, nil)
+		downCh <- struct {
+			code int
+			body []byte
+		}{r.StatusCode, bd}
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	// Both sender (403) and stranger (404) try to abort via /complete {"via":"lan"}.
+	if r, _ := do(t, "POST", base1+"/complete", aTok, bytes.NewReader([]byte(`{"via":"lan"}`))); r.StatusCode != 403 {
+		t.Fatalf("sender complete: %d", r.StatusCode)
+	}
+	if r, _ := do(t, "POST", base1+"/complete", xTok, bytes.NewReader([]byte(`{"via":"lan"}`))); r.StatusCode != 404 {
+		t.Fatalf("stranger complete: %d", r.StatusCode)
+	}
+	// Relay must still succeed when sender uploads!
+	upResp, upBody := do(t, "PUT", base1+"/data", aTok, bytes.NewReader(data))
+	downRes := <-downCh
+	if upResp.StatusCode != 200 || downRes.code != 200 || !bytes.Equal(downRes.body, data) {
+		t.Fatalf("unauthorized /complete broke relay: up=%d (%s) down=%d", upResp.StatusCode, upBody, downRes.code)
+	}
+
+	// 2. Cancelling a task while receiver is waiting in GET /data must wake it immediately (not wait 60s).
+	_, t2 := call(h, "POST", "/api/v1/transfers", aTok, map[string]any{"to_device_id": bID, "file_name": "wake.txt", "size": len(data), "sha256": hexSum(data)})
+	wb.expect("transfer.offer")
+	base2 := srv.URL + "/api/v1/transfers/" + t2["id"].(string)
+	do(t, "POST", base2+"/accept", bTok, nil)
+	wa.expect("transfer.accept")
+	woke := make(chan int, 1)
+	go func() {
+		r, _ := do(t, "GET", base2+"/data", bTok, nil)
+		woke <- r.StatusCode
+	}()
+	time.Sleep(100 * time.Millisecond)
+	do(t, "POST", base2+"/cancel", aTok, nil)
+	select {
+	case code := <-woke:
+		if code != 409 {
+			t.Fatalf("waiting download after cancel got %d, want 409", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiting download hung after cancel instead of waking immediately")
+	}
+
+	// 3. Long multi-byte UTF-8 reason on POST /fail must truncate cleanly by runes, not return 500.
+	_, t3 := call(h, "POST", "/api/v1/transfers", aTok, map[string]any{"to_device_id": bID, "file_name": "utf8.txt", "size": len(data), "sha256": hexSum(data)})
+	wb.expect("transfer.offer")
+	base3 := srv.URL + "/api/v1/transfers/" + t3["id"].(string)
+	do(t, "POST", base3+"/accept", bTok, nil)
+	wa.expect("transfer.accept")
+	longZh := bytes.Repeat([]byte("磁盘空间不足"), 40) // 720 bytes, 240 runes
+	if r, bd := do(t, "POST", base3+"/fail", bTok, bytes.NewReader(append(append([]byte(`{"reason":"`), longZh...), []byte(`"}`)...))); r.StatusCode != 200 {
+		t.Fatalf("utf8 fail reason: %d %s", r.StatusCode, bd)
 	}
 }
