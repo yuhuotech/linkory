@@ -143,12 +143,20 @@ func (s *Service) counts(ctx context.Context, spec Spec) (map[string]int64, erro
 	}
 	return out, nil
 }
+type rowQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
 func (s *Service) checkUser(ctx context.Context, spec Spec) error {
+	return s.checkUserDB(ctx, s.DB, spec)
+}
+
+func (s *Service) checkUserDB(ctx context.Context, db rowQuerier, spec Spec) error {
 	if spec.Kind == "retention" {
 		return nil
 	}
 	var n int
-	e := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE id=?`, spec.UserID).Scan(&n)
+	e := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE id=?`, spec.UserID).Scan(&n)
 	if e != nil {
 		return e
 	}
@@ -156,7 +164,7 @@ func (s *Service) checkUser(ctx context.Context, spec Spec) error {
 		return apiutil.ErrNotFound
 	}
 	if spec.Kind == "user_delete" {
-		e = s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM transfer_tasks WHERE user_id=? AND NOT (`+terminalSQL+`)`, spec.UserID).Scan(&n)
+		e = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM transfer_tasks WHERE user_id=? AND NOT (`+terminalSQL+`)`, spec.UserID).Scan(&n)
 		if e != nil {
 			return e
 		}
@@ -246,7 +254,7 @@ func (s *Service) createJob(w http.ResponseWriter, r *http.Request) {
 		apiutil.Fail(w, e)
 		return
 	}
-	if e = s.checkUser(r.Context(), spec); e != nil {
+	if e = s.checkUserDB(r.Context(), tx, spec); e != nil {
 		apiutil.Fail(w, e)
 		return
 	}
@@ -254,6 +262,10 @@ func (s *Service) createJob(w http.ResponseWriter, r *http.Request) {
 	if spec.Kind == "user_delete" {
 		var uid uint64
 		e = tx.QueryRowContext(r.Context(), `SELECT id FROM users WHERE id=? FOR UPDATE`, spec.UserID).Scan(&uid)
+		if e == sql.ErrNoRows {
+			apiutil.Fail(w, apiutil.ErrNotFound)
+			return
+		}
 		if e == nil {
 			var activeCount int
 			e = tx.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM transfer_tasks WHERE user_id=? AND NOT (`+terminalSQL+`)`, uid).Scan(&activeCount)

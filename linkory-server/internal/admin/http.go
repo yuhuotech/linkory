@@ -148,20 +148,44 @@ func (s *Service) overview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out["transfer_groups"] = groups
-	trend := []map[string]any{}
-	for i := 6; i >= 0; i-- {
-		start := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -i)
-		end := start.AddDate(0, 0, 1)
-		row := map[string]any{"date": start.Format("2006-01-02")}
-		for _, table := range []string{"users", "messages", "transfer_tasks"} {
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	since := today.AddDate(0, 0, -6)
+	until := today.AddDate(0, 0, 1)
+	countsByDay := map[string]map[string]int64{}
+	for _, table := range []string{"users", "messages", "transfer_tasks"} {
+		m := map[string]int64{}
+		rows, err := s.DB.QueryContext(r.Context(), "SELECT DATE_FORMAT(created_at,'%Y-%m-%d'), COUNT(*) FROM "+table+" WHERE created_at>=? AND created_at<? GROUP BY 1", since, until)
+		if err != nil {
+			apiutil.Fail(w, err)
+			return
+		}
+		for rows.Next() {
+			var day string
 			var n int64
-			if e := s.DB.QueryRowContext(r.Context(), "SELECT COUNT(*) FROM "+table+" WHERE created_at>=? AND created_at<?", start, end).Scan(&n); e != nil {
-				apiutil.Fail(w, e)
+			if err := rows.Scan(&day, &n); err != nil {
+				rows.Close()
+				apiutil.Fail(w, err)
 				return
 			}
-			row[table] = n
+			m[day] = n
 		}
-		trend = append(trend, row)
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			apiutil.Fail(w, err)
+			return
+		}
+		rows.Close()
+		countsByDay[table] = m
+	}
+	trend := make([]map[string]any, 0, 7)
+	for i := 6; i >= 0; i-- {
+		day := today.AddDate(0, 0, -i).Format("2006-01-02")
+		trend = append(trend, map[string]any{
+			"date":           day,
+			"users":          countsByDay["users"][day],
+			"messages":       countsByDay["messages"][day],
+			"transfer_tasks": countsByDay["transfer_tasks"][day],
+		})
 	}
 	out["trend"] = trend
 	apiutil.JSON(w, 200, out)

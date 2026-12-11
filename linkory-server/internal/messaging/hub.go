@@ -24,6 +24,7 @@ type client struct {
 	deviceID  string
 	sessionID string
 	userID    uint64
+	gen       uint64
 	out       chan []byte
 	conn      *websocket.Conn
 	cancel    context.CancelFunc
@@ -38,10 +39,11 @@ type Hub struct {
 
 	mu      sync.RWMutex
 	clients map[string]*client
+	gens    map[string]uint64
 }
 
 func NewHub(db *sql.DB, store *Store) *Hub {
-	h := &Hub{DB: db, Store: store, clients: map[string]*client{}}
+	h := &Hub{DB: db, Store: store, clients: map[string]*client{}, gens: map[string]uint64{}}
 	_, _ = db.Exec(`UPDATE devices SET status='offline' WHERE status='online'`)
 	return h
 }
@@ -91,6 +93,19 @@ func (c *client) send(typ string, data any) bool {
 	}
 }
 
+// sendBlocking applies backpressure while draining initial offline backlog so messages beyond the
+// channel buffer size are not silently dropped on reconnect.
+func (c *client) sendBlocking(ctx context.Context, typ string, data any) bool {
+	raw, _ := json.Marshal(data)
+	b, _ := json.Marshal(Envelope{V: 1, Type: typ, EventID: newID(), TS: time.Now().UnixMilli(), Data: raw})
+	select {
+	case c.out <- b:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 // Disconnect drops a device's live connection (e.g. after it was removed).
 func (h *Hub) Disconnect(deviceID string) {
 	h.mu.RLock()
@@ -114,13 +129,20 @@ func (h *Hub) DisconnectSession(deviceID, sessionID string) {
 func (h *Hub) register(c *client) {
 	h.mu.Lock()
 	old := h.clients[c.deviceID]
+	h.gens[c.deviceID]++
+	c.gen = h.gens[c.deviceID]
 	h.clients[c.deviceID] = c
 	h.mu.Unlock()
 	if old != nil {
 		old.cancel() // a device has one live connection; newest wins
 	}
+	if !h.isLatestGen(c.deviceID, c.gen) {
+		return
+	}
 	h.setStatus(c.deviceID, "online")
-	h.broadcastPresence(c.userID, c.deviceID, "device.online")
+	if h.isLatestGen(c.deviceID, c.gen) {
+		h.broadcastPresence(c.userID, c.deviceID, "device.online")
+	}
 }
 
 func (h *Hub) unregister(c *client) {
@@ -129,12 +151,25 @@ func (h *Hub) unregister(c *client) {
 	if !replaced {
 		delete(h.clients, c.deviceID)
 	}
+	gen := h.gens[c.deviceID]
 	h.mu.Unlock()
-	if replaced {
+	if replaced || gen != c.gen {
+		return
+	}
+	// Re-check before DB write and broadcast so a fast reconnect cannot be overwritten as offline.
+	if !h.isLatestGen(c.deviceID, c.gen) {
 		return
 	}
 	h.setStatus(c.deviceID, "offline")
-	h.broadcastPresence(c.userID, c.deviceID, "device.offline")
+	if h.isLatestGen(c.deviceID, c.gen) {
+		h.broadcastPresence(c.userID, c.deviceID, "device.offline")
+	}
+}
+
+func (h *Hub) isLatestGen(deviceID string, gen uint64) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.gens[deviceID] == gen
 }
 
 func (h *Hub) setStatus(deviceID, status string) {

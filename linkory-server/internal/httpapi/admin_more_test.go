@@ -180,6 +180,13 @@ func TestAdminCORSExcludedAndChangePasswordThrottled(t *testing.T) {
 	if code, _ := owner.request("POST", "auth/password", map[string]any{"old_password": "wrong-old-pass", "new_password": "a-brand-new-password-1"}); code != 429 {
 		t.Fatalf("admin changePassword not throttled: %d", code)
 	}
+
+	// Access denied on a path longer than 128 chars must return 403 (not 500 from audit target truncation).
+	viewer := managementLogin(t, h, "viewer")
+	longID := strings.Repeat("a", 160)
+	if code, _ := viewer.request("POST", "devices/"+longID+"/disconnect", map[string]any{"reason": "test"}); code != 403 {
+		t.Fatalf("long target path access.denied returned %d, want 403", code)
+	}
 }
 
 func TestAdminReadonlyAuditAndQueries(t *testing.T) {

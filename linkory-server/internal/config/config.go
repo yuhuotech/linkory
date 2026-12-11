@@ -1,6 +1,8 @@
 package config
 
 import (
+	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -44,6 +46,24 @@ func Load() Config {
 		WebCustomServer:     env("LINKORY_WEB_ALLOW_CUSTOM_SERVER", "") == "true",
 		MaxTransferBytes:    envInt64("LINKORY_MAX_TRANSFER_BYTES", 2<<30),
 	}
+}
+
+// Validate checks bounds so misconfigured environment variables fail fast instead of wrapping or
+// wiping offline messages (e.g. OfflineMsgTTL < 24h truncating to 0 retention days).
+func (c Config) Validate() error {
+	if c.AccessTokenTTL <= 0 {
+		return fmt.Errorf("LINKORY_ACCESS_TTL must be positive")
+	}
+	if c.RefreshTokenTTL <= 0 {
+		return fmt.Errorf("LINKORY_REFRESH_TTL must be positive")
+	}
+	if c.OfflineMsgTTL < 24*time.Hour || c.OfflineMsgTTL > 365*24*time.Hour {
+		return fmt.Errorf("LINKORY_OFFLINE_MSG_TTL must be between 24h and 8760h")
+	}
+	if c.MaxTransferBytes <= 0 || c.MaxTransferBytes >= math.MaxInt64 {
+		return fmt.Errorf("LINKORY_MAX_TRANSFER_BYTES must be positive and below MaxInt64")
+	}
+	return nil
 }
 
 func env(k, def string) string {

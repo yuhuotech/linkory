@@ -3,7 +3,6 @@ package httpapi
 import (
 	"bytes"
 	"compress/gzip"
-	"io"
 	"net/http"
 	"os"
 	"path"
@@ -65,14 +64,13 @@ func webHandler(opt Options) http.Handler {
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("Cache-Control", "no-cache") // revalidate (ETag) so a new release is picked up immediately
 
-		if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") && compressible(r.URL.Path) {
+		if r.Method != http.MethodHead && r.Header.Get("Range") == "" && strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") && compressible(r.URL.Path) {
 			// Flutter's script, wasm and fonts are large and compress well; many users are far from the server.
-			h.Set("Content-Encoding", "gzip")
+			// Initialize gzip lazily on the first body write so 304/204/ServeFile errors stay valid HTTP.
 			h.Add("Vary", "Accept-Encoding")
-			h.Del("Content-Length")
-			gz := gzip.NewWriter(w)
-			defer gz.Close()
-			w = &gzipResponse{ResponseWriter: w, Writer: gz}
+			gzw := &gzipResponse{ResponseWriter: w}
+			defer gzw.Close()
+			w = gzw
 		}
 
 		p := path.Clean("/" + r.URL.Path)
@@ -108,10 +106,44 @@ func compressible(p string) bool {
 
 type gzipResponse struct {
 	http.ResponseWriter
-	io.Writer
+	gz          *gzip.Writer
+	wroteHeader bool
+	bypass      bool
 }
 
-func (g *gzipResponse) Write(b []byte) (int, error) { return g.Writer.Write(b) }
+func (g *gzipResponse) WriteHeader(code int) {
+	if g.wroteHeader {
+		return
+	}
+	g.wroteHeader = true
+	if code == http.StatusNoContent || code == http.StatusNotModified || code >= 400 || g.Header().Get("Content-Encoding") != "" {
+		g.bypass = true
+		g.ResponseWriter.WriteHeader(code)
+		return
+	}
+	g.Header().Set("Content-Encoding", "gzip")
+	g.Header().Del("Content-Length")
+	g.ResponseWriter.WriteHeader(code)
+}
+
+func (g *gzipResponse) Write(b []byte) (int, error) {
+	if !g.wroteHeader {
+		g.WriteHeader(http.StatusOK)
+	}
+	if g.bypass {
+		return g.ResponseWriter.Write(b)
+	}
+	if g.gz == nil {
+		g.gz = gzip.NewWriter(g.ResponseWriter)
+	}
+	return g.gz.Write(b)
+}
+
+func (g *gzipResponse) Close() {
+	if g.gz != nil {
+		_ = g.gz.Close()
+	}
+}
 
 // cors lets the API be called from the listed page origins (browsers only: native clients ignore it). Credentials
 // are never used (the token goes in the Authorization header), so no Allow-Credentials.

@@ -64,7 +64,7 @@ func setupAdmin(t *testing.T) (*admin.Service, http.Handler) {
 			t.Fatal(e)
 		}
 	}
-	return s, NewRouter(db, auth.NewService(db, []byte("test-secret-test-secret-test-secret"), time.Minute, time.Hour), hub, 30*24*time.Hour, 10<<20, Options{Admin: s})
+	return s, NewRouter(db, auth.NewService(db, []byte("test-secret-test-secret-test-secret"), time.Minute, time.Hour), hub, 30*24*time.Hour, 10<<20, Options{Admin: s, Context: t.Context()})
 }
 func managementLogin(t *testing.T, h http.Handler, name string) *adminClient {
 	t.Helper()

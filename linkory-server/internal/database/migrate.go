@@ -28,6 +28,9 @@ func Open(dsn string) (*sql.DB, error) {
 		return nil, err
 	}
 	db := sql.OpenDB(connector)
+	db.SetMaxOpenConns(32)
+	db.SetMaxIdleConns(8)
+	db.SetConnMaxLifetime(3 * time.Minute)
 	return db, db.Ping()
 }
 

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -23,6 +24,10 @@ import (
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	cfg := config.Load()
+	if err := cfg.Validate(); err != nil {
+		log.Error("invalid config", "err", err)
+		os.Exit(1)
+	}
 
 	if cfg.MySQLDSN == "" {
 		log.Error("LINKORY_MYSQL_DSN is required (see linkory-server/.env.example)")
@@ -66,16 +71,33 @@ func main() {
 		}
 	}
 	workerCtx, workerCancel := context.WithCancel(context.Background())
-	defer workerCancel()
-	go adminSvc.Run(workerCtx)
+	var wg sync.WaitGroup
+	wg.Add(2)
 	go func() {
-		for range time.Tick(time.Hour) {
-			authSvc.PurgeTombstones(context.Background(), 30*24*time.Hour)
-			authSvc.PurgeStaleWebDevices(context.Background(), 30*24*time.Hour)
+		defer wg.Done()
+		adminSvc.Run(workerCtx)
+	}()
+	go func() {
+		defer wg.Done()
+		tick := time.NewTicker(time.Hour)
+		defer tick.Stop()
+		for {
+			select {
+			case <-workerCtx.Done():
+				return
+			case <-tick.C:
+				authSvc.PurgeTombstones(workerCtx, 30*24*time.Hour)
+				authSvc.PurgeStaleWebDevices(workerCtx, 30*24*time.Hour)
+			}
 		}
 	}()
 
-	srv := &http.Server{Addr: cfg.Addr, Handler: httpapi.NewRouter(db, authSvc, hub, cfg.OfflineMsgTTL, uint64(cfg.MaxTransferBytes), httpapi.Options{Admin: adminSvc, AdminDir: cfg.AdminDir, WebDir: cfg.WebDir, WebPrefix: cfg.WebPrefix, CORSOrigins: cfg.CORSOrigins, WebCustomServer: cfg.WebCustomServer}), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{
+		Addr:              cfg.Addr,
+		Handler:           httpapi.NewRouter(db, authSvc, hub, cfg.OfflineMsgTTL, uint64(cfg.MaxTransferBytes), httpapi.Options{Admin: adminSvc, AdminDir: cfg.AdminDir, WebDir: cfg.WebDir, WebPrefix: cfg.WebPrefix, CORSOrigins: cfg.CORSOrigins, WebCustomServer: cfg.WebCustomServer, Context: workerCtx}),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 	go func() {
 		log.Info("listening", "addr", cfg.Addr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -90,4 +112,6 @@ func main() {
 	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdown)
+	workerCancel()
+	wg.Wait()
 }

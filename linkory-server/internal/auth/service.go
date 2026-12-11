@@ -75,6 +75,12 @@ type Principal struct {
 
 var validTypes = map[string]bool{"windows": true, "macos": true, "linux": true, "android": true, "ios": true, "web": true}
 
+type dbtx interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
 func (s *Service) Register(ctx context.Context, username, password string) (uint64, error) {
 	username = strings.TrimSpace(username)
 	if l := len([]rune(username)); l < 3 || l > 32 {
@@ -120,83 +126,92 @@ func (s *Service) Login(ctx context.Context, username, password, ip string, d De
 	if disabled.Valid {
 		return nil, apiutil.ErrForbidden
 	}
-	// Hold the account through device/session registration so administrative
-	// freeze or deletion cannot race a successful password verification.
+	// Lock the account row exclusively when registering a device so administrative freeze/delete
+	// and concurrent web logins (MaxWebDevices / uniqueDeviceName) serialize atomically inside tx.
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 	var live uint64
-	if err = tx.QueryRowContext(ctx, `SELECT id FROM users WHERE id=? AND disabled_at IS NULL FOR SHARE`, uid).Scan(&live); err != nil {
-		return nil, apiutil.ErrForbidden
+	if err = tx.QueryRowContext(ctx, `SELECT id FROM users WHERE id=? AND disabled_at IS NULL FOR UPDATE`, uid).Scan(&live); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, apiutil.ErrForbidden
+		}
+		return nil, err
 	}
-	deviceID, err := s.ensureDevice(ctx, uid, d)
+	deviceID, retired, err := s.ensureDevice(ctx, tx, uid, d)
 	if err != nil {
 		return nil, err
 	}
-	tokens, err := s.newSession(ctx, uid, deviceID)
+	tokens, err := s.newSession(ctx, tx, uid, deviceID)
 	if err != nil {
 		return nil, err
 	}
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
+	if s.OnRevoke != nil && len(retired) > 0 {
+		s.OnRevoke(retired)
+	}
 	s.limiter.Reset(key)
 	return tokens, nil
 }
 
-func (s *Service) ensureDevice(ctx context.Context, uid uint64, d DeviceInfo) (string, error) {
+func (s *Service) ensureDevice(ctx context.Context, db dbtx, uid uint64, d DeviceInfo) (string, []string, error) {
 	if d.DeviceID != "" {
 		var owner uint64
 		var revoked sql.NullTime
-		err := s.DB.QueryRowContext(ctx, `SELECT user_id,revoked_at FROM devices WHERE id=?`, d.DeviceID).Scan(&owner, &revoked)
+		err := db.QueryRowContext(ctx, `SELECT user_id,revoked_at FROM devices WHERE id=?`, d.DeviceID).Scan(&owner, &revoked)
 		if err == nil && owner == uid && !revoked.Valid {
 			// Same device signing in again: keep its name (the user may have renamed it) but refresh what changes
 			// with updates, otherwise the device list would show the version it was first installed with.
 			if d.AppVersion != "" || d.OSVersion != "" {
-				_, _ = s.DB.ExecContext(ctx, `UPDATE devices SET app_version=IF(?='',app_version,?), os_version=IF(?='',os_version,?) WHERE id=?`,
+				_, _ = db.ExecContext(ctx, `UPDATE devices SET app_version=IF(?='',app_version,?), os_version=IF(?='',os_version,?) WHERE id=?`,
 					clip(d.AppVersion, 32), clip(d.AppVersion, 32), clip(d.OSVersion, 64), clip(d.OSVersion, 64), d.DeviceID)
 			}
-			return d.DeviceID, nil
+			return d.DeviceID, nil, nil
 		}
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return "", err
+			return "", nil, err
 		}
 		// Unknown / revoked / foreign device id: credentials lost, fall through to re-register.
 	}
 	d.Type = strings.ToLower(d.Type)
 	if !validTypes[d.Type] {
-		return "", apiutil.Err(400, "invalid_device_type", "device type must be windows|macos|linux|android|ios|web")
+		return "", nil, apiutil.Err(400, "invalid_device_type", "device type must be windows|macos|linux|android|ios|web")
 	}
 	if d.PublicKey == "" || len(d.PublicKey) > 128 {
-		return "", apiutil.Err(400, "invalid_public_key", "public_key required")
+		return "", nil, apiutil.Err(400, "invalid_public_key", "public_key required")
 	}
 	name := strings.TrimSpace(d.Name)
 	if name == "" || len([]rune(name)) > 64 {
-		return "", apiutil.Err(400, "invalid_device_name", "device name must be 1-64 characters")
+		return "", nil, apiutil.Err(400, "invalid_device_name", "device name must be 1-64 characters")
 	}
+	var retired []string
 	if d.Type == "web" {
-		if err := s.makeRoomForWebDevice(ctx, uid); err != nil {
-			return "", err
+		var err error
+		retired, err = s.makeRoomForWebDevice(ctx, db, uid)
+		if err != nil {
+			return "", nil, err
 		}
 	}
-	name, err := s.uniqueDeviceName(ctx, uid, name)
+	name, err := s.uniqueDeviceName(ctx, db, uid, name)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	id := uuid.NewString()
 	// Informational fields come from the client (Android reports a long kernel string): clip them
 	// to the column sizes instead of failing the login.
-	_, err = s.DB.ExecContext(ctx, `INSERT INTO devices(id,user_id,name,device_type,os_version,app_version,public_key) VALUES(?,?,?,?,?,?,?)`,
+	_, err = db.ExecContext(ctx, `INSERT INTO devices(id,user_id,name,device_type,os_version,app_version,public_key) VALUES(?,?,?,?,?,?,?)`,
 		id, uid, name, d.Type, clip(d.OSVersion, 64), clip(d.AppVersion, 32), d.PublicKey)
-	return id, err
+	return id, retired, err
 }
 
 // uniqueDeviceName keeps the devices of one account tellable apart: two browsers both calling themselves
 // "Chrome · macOS" become "Chrome · macOS" and "Chrome · macOS (2)". Only the newcomer is renamed (the user can rename it).
-func (s *Service) uniqueDeviceName(ctx context.Context, uid uint64, name string) (string, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT name FROM devices WHERE user_id=? AND revoked_at IS NULL`, uid)
+func (s *Service) uniqueDeviceName(ctx context.Context, db dbtx, uid uint64, name string) (string, error) {
+	rows, err := db.QueryContext(ctx, `SELECT name FROM devices WHERE user_id=? AND revoked_at IS NULL`, uid)
 	if err != nil {
 		return "", err
 	}
@@ -228,11 +243,11 @@ func (s *Service) uniqueDeviceName(ctx context.Context, uid uint64, name string)
 // site data makes a new device), so rather than refusing a sign-in the least recently seen offline one is retired.
 const MaxWebDevices = 10
 
-func (s *Service) makeRoomForWebDevice(ctx context.Context, uid uint64) error {
-	rows, err := s.DB.QueryContext(ctx, `SELECT id,status FROM devices WHERE user_id=? AND device_type='web' AND revoked_at IS NULL
+func (s *Service) makeRoomForWebDevice(ctx context.Context, db dbtx, uid uint64) ([]string, error) {
+	rows, err := db.QueryContext(ctx, `SELECT id,status FROM devices WHERE user_id=? AND device_type='web' AND revoked_at IS NULL
 		ORDER BY COALESCE(last_seen_at,created_at) ASC`, uid)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	type dev struct{ id, status string }
 	var all []dev
@@ -240,7 +255,7 @@ func (s *Service) makeRoomForWebDevice(ctx context.Context, uid uint64) error {
 		var d dev
 		if err := rows.Scan(&d.id, &d.status); err != nil {
 			rows.Close()
-			return err
+			return nil, err
 		}
 		all = append(all, d)
 	}
@@ -255,9 +270,12 @@ func (s *Service) makeRoomForWebDevice(ctx context.Context, uid uint64) error {
 		}
 	}
 	if len(all)-len(retire) >= MaxWebDevices {
-		return apiutil.Err(409, "too_many_web_devices", "too many browser devices are online; sign out of one first")
+		return nil, apiutil.Err(409, "too_many_web_devices", "too many browser devices are online; sign out of one first")
 	}
-	return s.revokeDevices(ctx, retire)
+	if err := s.revokeDevicesTx(ctx, db, retire); err != nil {
+		return nil, err
+	}
+	return retire, nil
 }
 
 // PurgeStaleWebDevices retires browser devices that have not been online for a long time.
@@ -275,20 +293,19 @@ func (s *Service) PurgeStaleWebDevices(ctx context.Context, olderThan time.Durat
 		}
 	}
 	rows.Close()
-	_ = s.revokeDevices(ctx, ids)
+	if s.revokeDevicesTx(ctx, s.DB, ids) == nil && s.OnRevoke != nil && len(ids) > 0 {
+		s.OnRevoke(ids)
+	}
 }
 
-func (s *Service) revokeDevices(ctx context.Context, ids []string) error {
+func (s *Service) revokeDevicesTx(ctx context.Context, db dbtx, ids []string) error {
 	for _, id := range ids {
-		if _, err := s.DB.ExecContext(ctx, `UPDATE devices SET revoked_at=UTC_TIMESTAMP(3), status='revoked' WHERE id=? AND revoked_at IS NULL`, id); err != nil {
+		if _, err := db.ExecContext(ctx, `UPDATE devices SET revoked_at=UTC_TIMESTAMP(3), status='revoked' WHERE id=? AND revoked_at IS NULL`, id); err != nil {
 			return err
 		}
-		if _, err := s.DB.ExecContext(ctx, `UPDATE device_sessions SET revoked_at=UTC_TIMESTAMP(3) WHERE device_id=? AND revoked_at IS NULL`, id); err != nil {
+		if _, err := db.ExecContext(ctx, `UPDATE device_sessions SET revoked_at=UTC_TIMESTAMP(3) WHERE device_id=? AND revoked_at IS NULL`, id); err != nil {
 			return err
 		}
-	}
-	if s.OnRevoke != nil && len(ids) > 0 {
-		s.OnRevoke(ids)
 	}
 	return nil
 }
@@ -301,10 +318,10 @@ func clip(s string, n int) string {
 	return s
 }
 
-func (s *Service) newSession(ctx context.Context, uid uint64, deviceID string) (*Tokens, error) {
+func (s *Service) newSession(ctx context.Context, db dbtx, uid uint64, deviceID string) (*Tokens, error) {
 	sid := uuid.NewString()
 	refresh := randomToken()
-	_, err := s.DB.ExecContext(ctx, `INSERT INTO device_sessions(id,device_id,refresh_token_hash,expires_at) VALUES(?,?,?,?)`,
+	_, err := db.ExecContext(ctx, `INSERT INTO device_sessions(id,device_id,refresh_token_hash,expires_at) VALUES(?,?,?,?)`,
 		sid, deviceID, sha(refresh), time.Now().UTC().Add(s.RefreshTTL))
 	if err != nil {
 		return nil, err

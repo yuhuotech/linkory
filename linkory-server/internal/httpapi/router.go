@@ -39,6 +39,8 @@ type Options struct {
 	WebCustomServer bool
 	// StrictCSP: serve with the admin console's tighter Content-Security-Policy (internal use for /admin/).
 	StrictCSP bool
+	// Context cancels background router goroutines (such as the transfer sweeper) on shutdown/test end.
+	Context context.Context
 }
 
 // originHosts is the host part of CORSOrigins, for the WebSocket origin check.
@@ -78,7 +80,11 @@ func NewRouter(db *sql.DB, authSvc *auth.Service, hub *messaging.Hub, offlineTTL
 			opt.Admin.AbortTransfer = tr.AbortAndNotify
 		}
 		tr.Routes(mux)
-		go tr.RunSweeper(context.Background())
+		sweepCtx := opt.Context
+		if sweepCtx == nil {
+			sweepCtx = context.Background()
+		}
+		go tr.RunSweeper(sweepCtx)
 		mh := &messaging.Handler{Hub: hub, Auth: authSvc, OfflineTTL: offlineTTL, OriginHosts: opt.originHosts()}
 		if opt.Admin != nil {
 			mh.OfflineTTLFor = func(ctx context.Context) time.Duration {
@@ -108,22 +114,34 @@ func NewRouter(db *sql.DB, authSvc *auth.Service, hub *messaging.Hub, offlineTTL
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
+			ctx := r.Context()
 			var users, devs, msgs int64
-			_ = db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&users)
-			_ = db.QueryRow(`SELECT COUNT(*) FROM devices WHERE revoked_at IS NULL`).Scan(&devs)
-			_ = db.QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&msgs)
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&users); err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM devices WHERE revoked_at IS NULL`).Scan(&devs); err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages`).Scan(&msgs); err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			rows, err := db.QueryContext(ctx, `SELECT status, mode, COUNT(*) FROM transfer_tasks GROUP BY status, mode`)
+			if err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			defer rows.Close()
 			w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 			fmt.Fprintf(w, "linkory_users %d\nlinkory_devices %d\nlinkory_messages %d\nlinkory_online_devices %d\nlinkory_relayed_bytes_total %d\n",
 				users, devs, msgs, hub.OnlineCount(), transfers.RelayedBytes.Load())
-			rows, err := db.Query(`SELECT status, mode, COUNT(*) FROM transfer_tasks GROUP BY status, mode`)
-			if err == nil {
-				defer rows.Close()
-				for rows.Next() {
-					var st, mode string
-					var n int64
-					if rows.Scan(&st, &mode, &n) == nil {
-						fmt.Fprintf(w, "linkory_transfers{status=%q,mode=%q} %d\n", st, mode, n)
-					}
+			for rows.Next() {
+				var st, mode string
+				var n int64
+				if rows.Scan(&st, &mode, &n) == nil {
+					fmt.Fprintf(w, "linkory_transfers{status=%q,mode=%q} %d\n", st, mode, n)
 				}
 			}
 		})

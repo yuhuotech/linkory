@@ -194,7 +194,7 @@ func TestWebSocketOriginCheck(t *testing.T) {
 
 	hub := messaging.NewHub(db, &messaging.Store{DB: db})
 	srv := httptest.NewServer(NewRouter(db, auth.NewService(db, []byte("test-secret-test-secret-test-secret"), time.Minute, time.Hour), hub, time.Hour, 1<<20,
-		Options{CORSOrigins: []string{"https://my.example.com"}}))
+		Options{CORSOrigins: []string{"https://my.example.com"}, Context: t.Context()}))
 	defer srv.Close()
 	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/ws"
 	dial := func(origin string) error {
@@ -214,5 +214,36 @@ func TestWebSocketOriginCheck(t *testing.T) {
 	}
 	if err := dial("https://evil.example.org"); err == nil {
 		t.Fatal("unlisted origin must be refused")
+	}
+}
+
+func TestMessageMaxBytesAndUUIDNormalization(t *testing.T) {
+	h := setup(t)
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	call(h, "POST", "/api/v1/auth/register", "", map[string]any{"username": "msg64k", "password": "password123"})
+	a, b := login(t, h, "msg64k", "mac"), login(t, h, "msg64k", "win")
+	wa := dial(t, srv, a["access_token"].(string))
+	wa.expect("presence.snapshot")
+	bid := b["device_id"].(string)
+
+	// 1. Exact MaxContentBytes (65,536 bytes) must persist cleanly (not fail MySQL TEXT 65,535 limit).
+	big := strings.Repeat("a", messaging.MaxContentBytes)
+	wa.send("message.send", map[string]any{"client_msg_id": "11111111-1111-4111-8111-111111111111", "to_device_id": bid, "type": "text", "content": big})
+	ack := wa.expect("message.ack")
+	if ack["status"] != "server_received" {
+		t.Fatalf("64KiB message ack: %v", ack)
+	}
+
+	// 2. Non-canonical UUID forms (urn:uuid: and compact hex) must normalize to canonical 36-char UUID and deduplicate.
+	wa.send("message.send", map[string]any{"client_msg_id": "urn:uuid:22222222-2222-4222-8222-222222222222", "to_device_id": bid, "type": "text", "content": "hi"})
+	ack1 := wa.expect("message.ack")
+	if ack1["duplicate"] != false {
+		t.Fatalf("first urn:uuid send: %v", ack1)
+	}
+	wa.send("message.send", map[string]any{"client_msg_id": "22222222222242228222222222222222", "to_device_id": bid, "type": "text", "content": "hi"})
+	ack2 := wa.expect("message.ack")
+	if ack2["duplicate"] != true || ack2["message_id"] != ack1["message_id"] {
+		t.Fatalf("compact UUID did not deduplicate: %v vs %v", ack2, ack1)
 	}
 }

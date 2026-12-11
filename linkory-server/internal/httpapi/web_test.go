@@ -268,3 +268,39 @@ func TestWebCanLiveUnderAPrefix(t *testing.T) {
 		t.Fatal("API routes must still work")
 	}
 }
+
+func TestWebHandlerGzipHeadNotModifiedAndRange(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "index.html"), []byte("<html>ok</html>"), 0o644)
+	os.WriteFile(filepath.Join(dir, "app.js"), []byte("console.log('hello world');"), 0o644)
+	h := NewRouter(nil, nil, nil, 0, 0, Options{WebDir: dir})
+
+	// 1. HEAD with Accept-Encoding: gzip must not write a gzip trailer body.
+	req := httptest.NewRequest("HEAD", "/app.js", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 || rec.Body.Len() != 0 {
+		t.Fatalf("HEAD gzip leaked body: code=%d len=%d", rec.Code, rec.Body.Len())
+	}
+
+	// 2. 304 Not Modified with Accept-Encoding: gzip must have empty body.
+	req = httptest.NewRequest("GET", "/app.js", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	req.Header.Set("If-Modified-Since", "Tue, 01 Jan 2099 00:00:00 GMT")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 304 || rec.Body.Len() != 0 {
+		t.Fatalf("304 gzip leaked body: code=%d len=%d", rec.Code, rec.Body.Len())
+	}
+
+	// 3. Range request with Accept-Encoding: gzip must bypass gzip so Content-Length matches raw bytes.
+	req = httptest.NewRequest("GET", "/app.js", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	req.Header.Set("Range", "bytes=0-6")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 206 || rec.Body.String() != "console" {
+		t.Fatalf("Range with gzip corrupted body: code=%d enc=%q body=%q", rec.Code, rec.Header().Get("Content-Encoding"), rec.Body.String())
+	}
+}

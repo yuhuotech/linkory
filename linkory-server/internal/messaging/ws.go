@@ -75,15 +75,19 @@ func (h *Handler) serveWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// Initial state: who is online, then everything not yet delivered.
-	c.send("presence.snapshot", map[string]any{"online_device_ids": h.Hub.OnlineDevices(p.UserID, p.DeviceID)})
+	// Initial state: who is online, then everything not yet delivered (blocking send prevents dropping >255 items).
+	if !c.sendBlocking(ctx, "presence.snapshot", map[string]any{"online_device_ids": h.Hub.OnlineDevices(p.UserID, p.DeviceID)}) {
+		return
+	}
 	ttl := h.OfflineTTL
 	if h.OfflineTTLFor != nil {
 		ttl = h.OfflineTTLFor(ctx)
 	}
 	if pending, err := h.Hub.Store.Pending(ctx, p.DeviceID, ttl); err == nil {
 		for _, m := range pending {
-			c.send("message.receive", m)
+			if !c.sendBlocking(ctx, "message.receive", m) {
+				return
+			}
 		}
 	}
 

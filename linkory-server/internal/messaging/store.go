@@ -33,10 +33,14 @@ func pair(a, b string) (string, string) {
 	return b, a
 }
 
+type dbQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
 // liveDeviceOwner returns the owner of a non-revoked device.
-func (s *Store) liveDeviceOwner(ctx context.Context, id string) (uint64, error) {
+func (s *Store) liveDeviceOwner(ctx context.Context, db dbQuerier, id string) (uint64, error) {
 	var uid uint64
-	err := s.DB.QueryRowContext(ctx, `SELECT user_id FROM devices WHERE id=? AND revoked_at IS NULL`, id).Scan(&uid)
+	err := db.QueryRowContext(ctx, `SELECT user_id FROM devices WHERE id=? AND revoked_at IS NULL`, id).Scan(&uid)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, apiutil.ErrNotFound
 	}
@@ -48,9 +52,11 @@ func (s *Store) Save(ctx context.Context, userID uint64, from, to, clientID, typ
 	if typ != "text" && typ != "clipboard" {
 		return nil, false, apiutil.Err(400, "invalid_type", "type must be text or clipboard")
 	}
-	if _, perr := uuid.Parse(clientID); perr != nil {
+	parsedID, perr := uuid.Parse(clientID)
+	if perr != nil {
 		return nil, false, apiutil.Err(400, "invalid_client_msg_id", "client_msg_id must be a UUID")
 	}
+	clientID = parsedID.String() // canonical 36-char UUID so format variants cannot bypass idempotency or CHAR(36)
 	if content == "" || len(content) > MaxContentBytes {
 		return nil, false, apiutil.Err(400, "invalid_content", "content must be 1..65536 bytes")
 	}
@@ -64,13 +70,22 @@ func (s *Store) Save(ctx context.Context, userID uint64, from, to, clientID, typ
 	defer tx.Rollback()
 	var liveUser uint64
 	if e := tx.QueryRowContext(ctx, `SELECT id FROM users WHERE id=? AND disabled_at IS NULL FOR SHARE`, userID).Scan(&liveUser); e != nil {
-		return nil, false, apiutil.ErrForbidden
+		if errors.Is(e, sql.ErrNoRows) {
+			return nil, false, apiutil.ErrForbidden
+		}
+		return nil, false, e
 	}
-	owner, err := s.liveDeviceOwner(ctx, to)
-	if err != nil || owner != userID {
+	owner, err := s.liveDeviceOwner(ctx, tx, to)
+	if err != nil {
+		if errors.Is(err, apiutil.ErrNotFound) {
+			return nil, false, apiutil.ErrNotFound
+		}
+		return nil, false, err
+	}
+	if owner != userID {
 		return nil, false, apiutil.ErrNotFound // do not reveal other accounts' devices
 	}
-	if existing, e := s.byClientID(ctx, from, clientID); e == nil {
+	if existing, e := s.byClientID(ctx, tx, from, clientID); e == nil {
 		return existing, true, nil
 	}
 	lo, hi := pair(from, to)
@@ -85,7 +100,7 @@ func (s *Store) Save(ctx context.Context, userID uint64, from, to, clientID, typ
 	_, err = tx.ExecContext(ctx, `INSERT INTO messages(id,conversation_id,client_msg_id,sender_device_id,receiver_device_id,msg_type,content) VALUES(?,?,?,?,?,?,?)`,
 		id, convID, clientID, from, to, typ, content)
 	if err != nil {
-		if existing, e := s.byClientID(ctx, from, clientID); e == nil { // lost an idempotency race
+		if existing, e := s.byClientID(ctx, tx, from, clientID); e == nil { // lost an idempotency race
 			return existing, true, nil
 		}
 		return nil, false, err
@@ -116,8 +131,8 @@ func (s *Store) get(ctx context.Context, id string) (*Message, error) {
 	return scan(s.DB.QueryRowContext(ctx, `SELECT `+msgCols+` FROM messages WHERE id=?`, id))
 }
 
-func (s *Store) byClientID(ctx context.Context, from, clientID string) (*Message, error) {
-	return scan(s.DB.QueryRowContext(ctx, `SELECT `+msgCols+` FROM messages WHERE sender_device_id=? AND client_msg_id=?`, from, clientID))
+func (s *Store) byClientID(ctx context.Context, db dbQuerier, from, clientID string) (*Message, error) {
+	return scan(db.QueryRowContext(ctx, `SELECT `+msgCols+` FROM messages WHERE sender_device_id=? AND client_msg_id=?`, from, clientID))
 }
 
 // MarkDelivered flags a message as delivered; only the receiver may do so. Returns the message if newly marked.
@@ -152,7 +167,7 @@ func (s *Store) Pending(ctx context.Context, receiver string, ttl time.Duration)
 
 // History returns messages between the calling device and peer, newest first, optionally before a timestamp.
 func (s *Store) History(ctx context.Context, userID uint64, self, peer string, before time.Time, limit int) ([]*Message, error) {
-	if owner, err := s.liveDeviceOwner(ctx, peer); err != nil || owner != userID {
+	if owner, err := s.liveDeviceOwner(ctx, s.DB, peer); err != nil || owner != userID {
 		return nil, apiutil.ErrNotFound
 	}
 	if limit <= 0 || limit > 200 {
@@ -201,8 +216,4 @@ func (s *Store) Conversations(ctx context.Context, userID uint64, self string) (
 		out = append(out, c)
 	}
 	return out, rows.Err()
-}
-
-func (s *Store) PurgeExpired(ctx context.Context, ttl time.Duration) {
-	_, _ = s.DB.ExecContext(ctx, `DELETE FROM messages WHERE delivered_at IS NULL AND created_at < ?`, time.Now().UTC().Add(-ttl))
 }
