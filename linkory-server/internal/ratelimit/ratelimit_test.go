@@ -38,3 +38,13 @@ func TestLimiterWindowExpiresAndPrunes(t *testing.T) {
 		t.Fatalf("prune left %d keys", len(l.failures))
 	}
 }
+
+func TestLimiterCapsActiveKeys(t *testing.T) {
+	l := New(time.Minute, 5)
+	for i := 0; i < maxKeys+500; i++ {
+		l.Fail("k-" + time.Duration(i).String())
+	}
+	if len(l.failures) > maxKeys {
+		t.Fatalf("limiter grew unbounded: %d > %d", len(l.failures), maxKeys)
+	}
+}

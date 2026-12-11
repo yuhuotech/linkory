@@ -144,6 +144,42 @@ func TestAdminLoginRateLimitSurvivesSpoofedIP(t *testing.T) {
 	if c := post("9.9.9.250"); c != 429 {
 		t.Fatal("brute force with rotating spoofed X-Real-IP was not limited", c)
 	}
+	// Behind a local reverse proxy (127.0.0.1), failed logins against one account from an attacker IP
+	// must NOT globally lock out a different legitimate admin logging in from another client IP.
+	r := httptest.NewRequest("POST", "http://admin.test/api/admin/v1/auth/login", strings.NewReader(`{"username":"viewer","password":"admin-test-password-123"}`))
+	r.RemoteAddr = "127.0.0.1:5555"
+	r.Header.Set("Origin", "http://admin.test")
+	r.Header.Set("X-Linkory-Admin", "1")
+	r.Header.Set("X-Real-IP", "10.0.0.99")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("unrelated admin globally locked out behind reverse proxy: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestAdminCORSExcludedAndChangePasswordThrottled(t *testing.T) {
+	_, h := setupAdmin(t)
+	// Wrap with CORS allowed for all origins, matching LINKORY_CORS_ORIGINS=*: admin paths must never get CORS headers.
+	ch := cors([]string{"*"}, h)
+	req := httptest.NewRequest("OPTIONS", "http://admin.test/api/admin/v1/auth/me", nil)
+	req.Header.Set("Origin", "https://evil.example")
+	rec := httptest.NewRecorder()
+	ch.ServeHTTP(rec, req)
+	if rec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("admin path exposed CORS header: %q", rec.Header().Get("Access-Control-Allow-Origin"))
+	}
+
+	// Admin changePassword must throttle repeated wrong old_password guesses.
+	owner := managementLogin(t, h, "owner")
+	for i := 0; i < 5; i++ {
+		if code, _ := owner.request("POST", "auth/password", map[string]any{"old_password": "wrong-old-pass", "new_password": "a-brand-new-password-1"}); code != 400 {
+			t.Fatalf("attempt %d: %d", i, code)
+		}
+	}
+	if code, _ := owner.request("POST", "auth/password", map[string]any{"old_password": "wrong-old-pass", "new_password": "a-brand-new-password-1"}); code != 429 {
+		t.Fatalf("admin changePassword not throttled: %d", code)
+	}
 }
 
 func TestAdminReadonlyAuditAndQueries(t *testing.T) {

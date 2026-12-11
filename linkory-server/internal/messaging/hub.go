@@ -21,13 +21,14 @@ type Envelope struct {
 }
 
 type client struct {
-	deviceID string
-	userID   uint64
-	out      chan []byte
-	conn     *websocket.Conn
-	cancel   context.CancelFunc
-	lanAddrs []string // where this device accepts direct transfers (guarded by Hub.mu)
-	lanPort  int
+	deviceID  string
+	sessionID string
+	userID    uint64
+	out       chan []byte
+	conn      *websocket.Conn
+	cancel    context.CancelFunc
+	lanAddrs  []string // where this device accepts direct transfers (guarded by Hub.mu)
+	lanPort   int
 }
 
 // Hub tracks live device connections (single-instance, in-memory presence).
@@ -96,6 +97,16 @@ func (h *Hub) Disconnect(deviceID string) {
 	c := h.clients[deviceID]
 	h.mu.RUnlock()
 	if c != nil {
+		c.cancel()
+	}
+}
+
+// DisconnectSession drops the device's live connection only if it was opened with sessionID.
+func (h *Hub) DisconnectSession(deviceID, sessionID string) {
+	h.mu.RLock()
+	c := h.clients[deviceID]
+	h.mu.RUnlock()
+	if c != nil && c.sessionID == sessionID {
 		c.cancel()
 	}
 }

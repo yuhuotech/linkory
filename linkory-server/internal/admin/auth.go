@@ -284,11 +284,16 @@ func (s *Service) login(w http.ResponseWriter, r *http.Request) {
 		apiutil.Fail(w, apiutil.Err(400, "invalid_input", "输入过长"))
 		return
 	}
-	// Rate-limit on several independent keys: the raw TCP peer address always counts (a client
-	// cannot spoof it merely by sending a header, even from a trusted proxy's own address), the
-	// reported IP catches the real client behind a proxy, and the username stops an attacker from
-	// defeating both by claiming a fresh IP on every attempt.
-	limitKeys := []string{"conn\x00" + s.rawAddr(r), "ip\x00" + s.sourceIP(r), "user\x00" + strings.ToLower(in.Username)}
+	// Rate-limit on independent keys: behind a trusted reverse proxy (e.g. local nginx on 127.0.0.1)
+	// keying bare rawAddr would let 5 failed guesses lock out every admin globally, so pair rawAddr
+	// with the target username there (still defeats spoofed X-Real-IP rotation against any account);
+	// direct untrusted connections also throttle bare rawAddr.
+	userKey := strings.ToLower(in.Username)
+	connKey := "conn\x00" + s.rawAddr(r)
+	if s.trusted(r) {
+		connKey += "\x00" + userKey
+	}
+	limitKeys := []string{connKey, "ip\x00" + s.sourceIP(r), "user\x00" + userKey}
 	if s.limiter.Blocked(limitKeys...) {
 		apiutil.Fail(w, apiutil.Err(429, "rate_limited", "失败次数过多，请 5 分钟后重试"))
 		return
@@ -370,23 +375,29 @@ func (s *Service) changePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := actor(r)
+	pwKey := fmt.Sprintf("pw\x00%d", p.ID)
+	if s.limiter.Blocked(pwKey) {
+		apiutil.Fail(w, apiutil.Err(429, "rate_limited", "原密码错误次数过多，请 5 分钟后重试"))
+		return
+	}
+	var hash string
+	if e := s.DB.QueryRowContext(r.Context(), `SELECT password_hash FROM admin_accounts WHERE id=?`, p.ID).Scan(&hash); e != nil {
+		apiutil.Fail(w, e)
+		return
+	}
+	if !verify(in.Old, hash) {
+		s.limiter.Fail(pwKey)
+		apiutil.Fail(w, apiutil.Err(400, "wrong_password", "原密码不正确"))
+		return
+	}
+	newHash := passwordHash(in.New)
 	tx, e := s.DB.BeginTx(r.Context(), nil)
 	if e != nil {
 		apiutil.Fail(w, e)
 		return
 	}
 	defer tx.Rollback()
-	var hash string
-	e = tx.QueryRowContext(r.Context(), `SELECT password_hash FROM admin_accounts WHERE id=? FOR UPDATE`, p.ID).Scan(&hash)
-	if e != nil {
-		apiutil.Fail(w, e)
-		return
-	}
-	if !verify(in.Old, hash) {
-		apiutil.Fail(w, apiutil.Err(400, "wrong_password", "原密码不正确"))
-		return
-	}
-	if _, e = tx.ExecContext(r.Context(), `UPDATE admin_accounts SET password_hash=? WHERE id=?`, passwordHash(in.New), p.ID); e == nil {
+	if _, e = tx.ExecContext(r.Context(), `UPDATE admin_accounts SET password_hash=? WHERE id=?`, newHash, p.ID); e == nil {
 		_, e = tx.ExecContext(r.Context(), `DELETE FROM admin_sessions WHERE admin_id=? AND token_hash<>?`, p.ID, digest(p.token))
 	}
 	if e == nil {
@@ -399,5 +410,6 @@ func (s *Service) changePassword(w http.ResponseWriter, r *http.Request) {
 		apiutil.Fail(w, e)
 		return
 	}
+	s.limiter.Reset(pwKey)
 	w.WriteHeader(204)
 }

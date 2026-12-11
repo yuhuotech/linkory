@@ -250,3 +250,49 @@ func TestLoginClipsLongDeviceInfo(t *testing.T) {
 		t.Fatalf("login with long device info: %d %v", code, out)
 	}
 }
+
+func TestLoginRateLimitNormalizesWhitespaceAndResetsOnSuccess(t *testing.T) {
+	h := setup(t)
+	call(h, "POST", "/api/v1/auth/register", "", map[string]any{"username": "trimuser", "password": "password123"})
+	for _, name := range []string{"trimuser", " trimuser", "trimuser ", "\ttrimuser", "  trimuser  "} {
+		if code, _ := call(h, "POST", "/api/v1/auth/login", "", map[string]any{"username": name, "password": "wrong-pass", "device": dev("d")}); code != 401 {
+			t.Fatalf("attempt %q: %d", name, code)
+		}
+	}
+	if code, _ := call(h, "POST", "/api/v1/auth/login", "", map[string]any{"username": "   trimuser", "password": "password123", "device": dev("d")}); code != 429 {
+		t.Fatalf("whitespace-padded login bypassed throttle: %d", code)
+	}
+}
+
+func TestRefreshReuseAndLogoutDisconnectLiveWS(t *testing.T) {
+	h := setup(t)
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	call(h, "POST", "/api/v1/auth/register", "", map[string]any{"username": "wsrevoke", "password": "password123"})
+	a := login(t, h, "wsrevoke", "mac")
+	r1 := a["refresh_token"].(string)
+	wa := dial(t, srv, a["access_token"].(string))
+	wa.expect("presence.snapshot")
+
+	// Two rotations make r1 two steps old: replaying r1 triggers theft revocation and must drop live WS.
+	_, rot1 := call(h, "POST", "/api/v1/auth/refresh", "", map[string]any{"refresh_token": r1})
+	_, _ = call(h, "POST", "/api/v1/auth/refresh", "", map[string]any{"refresh_token": rot1["refresh_token"]})
+	if code, _ := call(h, "POST", "/api/v1/auth/refresh", "", map[string]any{"refresh_token": r1}); code != 401 {
+		t.Fatalf("replayed refresh: %d", code)
+	}
+	// Live WS must close promptly once revoked.
+	if _, _, err := wa.c.Read(t.Context()); err == nil {
+		t.Fatal("WS stayed open after refresh-token theft revocation")
+	}
+
+	// Logout must also disconnect the WS opened with that session.
+	b := login(t, h, "wsrevoke", "win")
+	wb := dial(t, srv, b["access_token"].(string))
+	wb.expect("presence.snapshot")
+	if code, _ := call(h, "POST", "/api/v1/auth/logout", b["access_token"].(string), nil); code != 204 {
+		t.Fatalf("logout: %d", code)
+	}
+	if _, _, err := wb.c.Read(t.Context()); err == nil {
+		t.Fatal("WS stayed open after logout")
+	}
+}

@@ -129,7 +129,7 @@ func cors(origins []string, next http.Handler) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		o := r.Header.Get("Origin")
-		if o != "" && (strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/healthz") && allowed(o) {
+		if o != "" && (strings.HasPrefix(r.URL.Path, "/api/v1/") || r.URL.Path == "/healthz") && allowed(o) {
 			h := w.Header()
 			h.Add("Vary", "Origin")
 			h.Set("Access-Control-Allow-Origin", o)

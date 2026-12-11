@@ -35,8 +35,10 @@ type Service struct {
 	RefreshGrace time.Duration
 
 	// OnRevoke is called with the devices whose sessions were just revoked (e.g. after a password
-	// change) so live connections can be dropped.
+	// change or refresh-token theft) so live connections can be dropped.
 	OnRevoke func(deviceIDs []string)
+	// OnLogout is called when a single session logs out so its live WS connection can be dropped.
+	OnLogout func(deviceID, sessionID string)
 
 	limiter *ratelimit.Limiter
 }
@@ -95,6 +97,7 @@ func (s *Service) Register(ctx context.Context, username, password string) (uint
 
 // Login verifies credentials and registers the device (or re-authenticates a known one).
 func (s *Service) Login(ctx context.Context, username, password, ip string, d DeviceInfo) (*Tokens, error) {
+	username = strings.TrimSpace(username)
 	key := strings.ToLower(username) + "|" + ip
 	if s.tooManyFailures(key) {
 		return nil, apiutil.Err(429, "too_many_attempts", "too many failed logins, retry later")
@@ -102,7 +105,7 @@ func (s *Service) Login(ctx context.Context, username, password, ip string, d De
 	var uid uint64
 	var hash string
 	var disabled sql.NullTime
-	err := s.DB.QueryRowContext(ctx, `SELECT id,password_hash,disabled_at FROM users WHERE username=?`, strings.TrimSpace(username)).Scan(&uid, &hash, &disabled)
+	err := s.DB.QueryRowContext(ctx, `SELECT id,password_hash,disabled_at FROM users WHERE username=?`, username).Scan(&uid, &hash, &disabled)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
@@ -139,6 +142,7 @@ func (s *Service) Login(ctx context.Context, username, password, ip string, d De
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
+	s.limiter.Reset(key)
 	return tokens, nil
 }
 
@@ -349,9 +353,16 @@ func (s *Service) Refresh(ctx context.Context, refresh string) (*Tokens, error) 
 				return s.tokens(uid, did, cur, next)
 			}
 		}
-		// Possible token theft: kill every session of this device.
-		_, _ = tx.ExecContext(ctx, `UPDATE device_sessions SET revoked_at=UTC_TIMESTAMP(3) WHERE device_id=? AND revoked_at IS NULL`, did)
-		_ = tx.Commit()
+		// Possible token theft: kill every session of this device and drop its live WS connection.
+		if _, err := tx.ExecContext(ctx, `UPDATE device_sessions SET revoked_at=UTC_TIMESTAMP(3) WHERE device_id=? AND revoked_at IS NULL`, did); err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		if s.OnRevoke != nil {
+			s.OnRevoke([]string{did})
+		}
 		return nil, apiutil.ErrUnauthorized
 	}
 	if devRevoked.Valid || time.Now().UTC().After(exp) {
@@ -413,12 +424,13 @@ func (s *Service) ChangePassword(ctx context.Context, p Principal, oldPw, newPw 
 	}
 	rows.Close()
 	if _, err := tx.ExecContext(ctx, `UPDATE device_sessions s JOIN devices d ON d.id=s.device_id
-		SET s.revoked_at=UTC_TIMESTAMP(3) WHERE d.user_id=? AND d.id<>? AND s.revoked_at IS NULL`, p.UserID, p.DeviceID); err != nil {
+		SET s.revoked_at=UTC_TIMESTAMP(3) WHERE d.user_id=? AND s.id<>? AND s.revoked_at IS NULL`, p.UserID, p.SessionID); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	s.limiter.Reset(key)
 	if s.OnRevoke != nil && len(others) > 0 {
 		s.OnRevoke(others)
 	}
@@ -431,8 +443,13 @@ func (s *Service) PurgeTombstones(ctx context.Context, olderThan time.Duration) 
 }
 
 func (s *Service) Logout(ctx context.Context, p Principal) error {
-	_, err := s.DB.ExecContext(ctx, `UPDATE device_sessions SET revoked_at=UTC_TIMESTAMP(3) WHERE id=? AND revoked_at IS NULL`, p.SessionID)
-	return err
+	if _, err := s.DB.ExecContext(ctx, `UPDATE device_sessions SET revoked_at=UTC_TIMESTAMP(3) WHERE id=? AND revoked_at IS NULL`, p.SessionID); err != nil {
+		return err
+	}
+	if s.OnLogout != nil {
+		s.OnLogout(p.DeviceID, p.SessionID)
+	}
+	return nil
 }
 
 // Authenticate validates an access token and that its session and device are still live.
@@ -490,10 +507,10 @@ func verifyPassword(pw, enc string) bool {
 	}
 	salt, e1 := base64.RawStdEncoding.DecodeString(p[3])
 	want, e2 := base64.RawStdEncoding.DecodeString(p[4])
-	if e1 != nil || e2 != nil {
+	if e1 != nil || e2 != nil || len(salt) != 16 || len(want) != 32 {
 		return false
 	}
-	got := argon2.IDKey([]byte(pw), salt, 2, 64*1024, 1, uint32(len(want)))
+	got := argon2.IDKey([]byte(pw), salt, 2, 64*1024, 1, 32)
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 

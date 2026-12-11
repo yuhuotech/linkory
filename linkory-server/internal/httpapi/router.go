@@ -70,6 +70,7 @@ func NewRouter(db *sql.DB, authSvc *auth.Service, hub *messaging.Hub, offlineTTL
 				hub.Disconnect(id)
 			}
 		}
+		authSvc.OnLogout = hub.DisconnectSession
 		authSvc.Routes(mux)
 		(&devices.Handler{DB: db, Auth: authSvc, OnRemove: func(id string) { hub.Disconnect(id) }}).Routes(mux)
 		tr := &transfers.Handler{Svc: &transfers.Service{DB: db, MaxBytes: maxTransfer}, Auth: authSvc, Hub: hub}

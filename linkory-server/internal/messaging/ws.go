@@ -53,7 +53,7 @@ func (h *Handler) serveWS(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadLimit(256 * 1024)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	c := &client{deviceID: p.DeviceID, userID: p.UserID, out: make(chan []byte, 256), conn: conn, cancel: cancel}
+	c := &client{deviceID: p.DeviceID, sessionID: p.SessionID, userID: p.UserID, out: make(chan []byte, 256), conn: conn, cancel: cancel}
 	h.Hub.register(c)
 	defer func() { h.Hub.unregister(c); conn.CloseNow() }()
 

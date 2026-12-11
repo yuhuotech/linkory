@@ -13,15 +13,19 @@ const (
 	DefaultMaxFailures = 5
 )
 
-// pruneThreshold bounds memory: once this many keys are tracked, Fail sweeps expired ones.
-const pruneThreshold = 1024
+// pruneThreshold triggers a lazy sweep; maxKeys caps memory even under active-window key floods.
+const (
+	pruneThreshold = 1024
+	maxKeys        = 16384
+)
 
 type Limiter struct {
 	window time.Duration
 	max    int
 
-	mu       sync.Mutex
-	failures map[string][]time.Time
+	mu        sync.Mutex
+	failures  map[string][]time.Time
+	lastPrune time.Time
 }
 
 func New(window time.Duration, max int) *Limiter {
@@ -44,12 +48,35 @@ func (l *Limiter) Blocked(keys ...string) bool {
 func (l *Limiter) Fail(keys ...string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.failures) >= pruneThreshold {
-		l.pruneLocked()
-	}
 	now := time.Now()
+	if len(l.failures) >= pruneThreshold && (l.lastPrune.IsZero() || now.Sub(l.lastPrune) >= l.window/4) {
+		l.pruneLocked()
+		l.lastPrune = now
+	}
 	for _, k := range keys {
+		if _, exists := l.failures[k]; !exists && len(l.failures) >= maxKeys {
+			l.evictOldestLocked()
+		}
 		l.failures[k] = append(l.recentLocked(k), now)
+	}
+}
+
+func (l *Limiter) evictOldestLocked() {
+	var oldestKey string
+	var oldestTime time.Time
+	for k, ts := range l.failures {
+		if len(ts) == 0 {
+			delete(l.failures, k)
+			return
+		}
+		last := ts[len(ts)-1]
+		if oldestKey == "" || last.Before(oldestTime) {
+			oldestKey = k
+			oldestTime = last
+		}
+	}
+	if oldestKey != "" {
+		delete(l.failures, oldestKey)
 	}
 }
 
