@@ -15,9 +15,10 @@ pids=$(lsof -nP -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null | sort -u || true)
 foreign=0
 for pid in $pids; do
   name=$(ps -o comm= -p "$pid" 2>/dev/null || true)
+  [ -n "$name" ] || continue
   if [ "$(basename "$name")" != "linkory-server" ]; then
     echo "端口 $port 被其他程序占用（不会动它）：" >&2
-    ps -o pid=,command= -p "$pid" | cut -c1-160 >&2
+    ps -o pid=,command= -p "$pid" 2>/dev/null | cut -c1-160 >&2 || true
     foreign=1
   fi
 done
@@ -32,11 +33,14 @@ if [ -n "$pids" ]; then
     sleep 0.5
   done
   still=$(lsof -nP -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null || true)
-  if [ -n "$still" ]; then
-    echo "超时未退出，强制结束：$still" >&2
-    kill -KILL $still 2>/dev/null || true
-    sleep 0.5
-  fi
+  for pid in $still; do
+    name=$(ps -o comm= -p "$pid" 2>/dev/null || true)
+    if [ -n "$name" ] && [ "$(basename "$name")" = "linkory-server" ]; then
+      echo "超时未退出，强制结束：$pid" >&2
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+  done
+  [ -n "$still" ] && sleep 0.5
 fi
 
 mkdir -p bin

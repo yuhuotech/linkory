@@ -40,6 +40,10 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs 
 Name: "{autoprograms}\连信 Linkory"; Filename: "{app}\linkory_app.exe"
 Name: "{autodesktop}\连信 Linkory"; Filename: "{app}\linkory_app.exe"; Tasks: desktopicon
 
+[Registry]
+; Clean up the user-configured launch-at-login entry on uninstall (written by DesktopShell.setAutostart).
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "Linkory"; Flags: uninsdeletevalue
+
 [Run]
 Filename: "{app}\linkory_app.exe"; Description: "启动连信 Linkory"; Flags: nowait postinstall skipifsilent
 ; Silent installs are in-app updates: start the new version again when done.
@@ -50,10 +54,15 @@ Filename: "{app}\linkory_app.exe"; Flags: nowait; Check: WizardSilent
 // (Ends only this user's instance; any chat state is already on disk or on the server.)
 procedure StopApp();
 var
-  rc: Integer;
+  rc, i: Integer;
 begin
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM linkory_app.exe', '', SW_HIDE, ewWaitUntilTerminated, rc);
-  Sleep(500); // let Windows release the file handles
+  for i := 0 to 9 do begin
+    Sleep(300);
+    // tasklist exits 0 and prints the process name while still alive; find /i exits 1 once gone.
+    if not Exec(ExpandConstant('{sys}\cmd.exe'), '/C tasklist /FI "IMAGENAME eq linkory_app.exe" | find /I "linkory_app.exe" >NUL', '', SW_HIDE, ewWaitUntilTerminated, rc) or (rc <> 0) then
+      Break;
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

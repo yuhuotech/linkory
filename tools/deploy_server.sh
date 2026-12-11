@@ -29,17 +29,21 @@ esac
 arch=$(ssh_ uname -m)
 case "$arch" in x86_64) goarch=amd64 ;; aarch64) goarch=arm64 ;; *) echo "不支持的架构: $arch" >&2; exit 1 ;; esac
 
-echo "==> 构建 linux/$goarch"
+ver=$(git describe --tags --always --dirty 2>/dev/null | sed 's/^v//' || echo dev)
+echo "==> 构建 linux/$goarch ($ver)"
 out=$(mktemp -d)/linkory-server
-(cd linkory-server && GOOS=linux GOARCH=$goarch CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$out" ./cmd/linkory-server)
+trap 'rm -rf "$(dirname "$out")"' EXIT
+(cd linkory-server && GOOS=linux GOARCH=$goarch CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X github.com/linkory/linkory-server/internal/httpapi.Version=$ver" -o "$out" ./cmd/linkory-server)
 
 echo "==> 上传到 $HOST"
-scp -q -o BatchMode=yes "$out" "$HOST:/tmp/linkory-server.new"
-rm -rf "$(dirname "$out")"
+rdir=$(ssh_ "mktemp -d /tmp/linkory-server.XXXXXX")
+ssh_ "chmod 700 '$rdir'"
+scp -q -o BatchMode=yes "$out" "$HOST:$rdir/linkory-server"
 
 echo "==> 初始化（如需要）并重启服务"
-ssh_ "sudo DIR='$DEPLOY_DIR' PORT='$DEPLOY_PORT' DB='$DEPLOY_DB' SERVICE='$SERVICE' bash -s" <<'REMOTE'
+ssh_ "sudo RDIR='$rdir' DIR='$DEPLOY_DIR' PORT='$DEPLOY_PORT' DB='$DEPLOY_DB' SERVICE='$SERVICE' bash -s" <<'REMOTE'
 set -euo pipefail
+trap 'rm -rf "$RDIR"' EXIT
 id linkory >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin linkory
 install -d -m 755 "$DIR" /etc/linkory
 
@@ -51,12 +55,14 @@ if [ ! -f /etc/linkory/server.env ]; then
             CREATE USER IF NOT EXISTS 'linkory'@'localhost' IDENTIFIED BY '$pw';
             ALTER USER 'linkory'@'localhost' IDENTIFIED BY '$pw';
             GRANT ALL PRIVILEGES ON \`$DB\`.* TO 'linkory'@'localhost';"
-  umask 077
-  cat > /etc/linkory/server.env <<ENV
+  (
+    umask 077
+    cat > /etc/linkory/server.env <<ENV
 LINKORY_ADDR=:$PORT
 LINKORY_MYSQL_DSN=linkory:$pw@tcp(127.0.0.1:3306)/$DB?parseTime=true&charset=utf8mb4&loc=UTC
 LINKORY_JWT_SECRET=$jwt
 ENV
+  )
   chown root:linkory /etc/linkory/server.env
   chmod 640 /etc/linkory/server.env
   echo "已初始化数据库 $DB 与 /etc/linkory/server.env"
@@ -85,9 +91,8 @@ PrivateTmp=true
 WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
-install -m 755 /tmp/linkory-server.new "$DIR/linkory-server.next"
+install -m 755 "$RDIR/linkory-server" "$DIR/linkory-server.next"
 mv -f "$DIR/linkory-server.next" "$DIR/linkory-server"
-rm -f /tmp/linkory-server.new
 systemctl enable "$SERVICE" >/dev/null 2>&1
 systemctl restart "$SERVICE"   # SIGTERM → 服务端优雅退出后再启动新进程
 

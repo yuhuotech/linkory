@@ -18,15 +18,16 @@ ENVS='export PUB_HOSTED_URL=https://pub.flutter-io.cn FLUTTER_STORAGE_BASE_URL=h
 install_desktop() {
   echo "==> 安装桌面启动器与图标"
   tmp=$(mktemp -d)
+  rdir=$(ssh_ "mktemp -d /tmp/linkory-icons.XXXXXX")
+  trap 'rm -rf "$tmp"; ssh_ "rm -rf '\''$rdir'\''" 2>/dev/null || true' RETURN
   for n in 32 64 128 256 512; do cp "linkory-app/assets/icons/app_$n.png" "$tmp/linkory-$n.png"; done
-  scp -q -o BatchMode=yes "$tmp"/linkory-*.png "$HOST:/tmp/"
-  rm -rf "$tmp"
-  ssh_ 'sudo bash -s' <<'REMOTE'
+  scp -q -o BatchMode=yes "$tmp"/linkory-*.png "$HOST:$rdir/"
+  ssh_ "sudo RDIR='$rdir' bash -s" <<'REMOTE'
 set -e
 for n in 32 64 128 256 512; do
-  install -D -m 644 /tmp/linkory-$n.png /usr/share/icons/hicolor/${n}x${n}/apps/com.yuhuo.linkory.png
-  rm -f /tmp/linkory-$n.png
+  install -D -m 644 "$RDIR/linkory-$n.png" /usr/share/icons/hicolor/${n}x${n}/apps/com.yuhuo.linkory.png
 done
+rm -rf "$RDIR"
 # The file name matches the GTK application id so the dock/Alt-Tab groups the window with this icon.
 cat > /usr/share/applications/com.yuhuo.linkory.desktop <<'DESKTOP'
 [Desktop Entry]
@@ -63,21 +64,23 @@ case "${1:-build}" in
       --exclude ephemeral/ --exclude '.flutter-plugins*' --exclude '.packages' --exclude 'GeneratedPluginRegistrant.*' --exclude '/linux/flutter/generated_plugin*' \
       linkory-app/ "$HOST:linkory-build/linkory-app/"
     echo "==> 远端构建 release（首次较慢）"
-    ssh_ "$ENVS cd ~/linkory-build/linkory-app && $FLUTTER config --enable-linux-desktop >/dev/null && $FLUTTER pub get >/dev/null && $FLUTTER build linux --release --dart-define=LINKORY_DEFAULT_SERVER=$SERVER 2>&1 | tail -25; test -x build/linux/x64/release/bundle/linkory_app"
+    ssh_ "set -euo pipefail; $ENVS cd ~/linkory-build/linkory-app && rm -rf build/linux/x64/release/bundle && $FLUTTER config --enable-linux-desktop >/dev/null && $FLUTTER pub get >/dev/null && $FLUTTER build linux --release --dart-define=LINKORY_DEFAULT_SERVER=$SERVER 2>&1 | tail -25 && test -x build/linux/x64/release/bundle/linkory_app"
     echo "==> 安装到 /opt/linkory-app"
     ssh_ 'sudo rm -rf /opt/linkory-app.new && sudo cp -r ~/linkory-build/linkory-app/build/linux/x64/release/bundle /opt/linkory-app.new && sudo rm -rf /opt/linkory-app && sudo mv /opt/linkory-app.new /opt/linkory-app && ls /opt/linkory-app | head'
     install_desktop
     ;;
   start)
-    ssh_ 'sudo bash -s' <<'REMOTE'
+    ruser=$(ssh_ 'id -un')
+    rhome=$(ssh_ 'printf %s "$HOME"')
+    ssh_ "sudo RUSER='$ruser' RHOME='$rhome' bash -s" <<'REMOTE'
 cat > /etc/systemd/system/linkory-node.service <<UNIT
 [Unit]
 Description=Linkory Linux client (virtual display)
 After=network-online.target
 
 [Service]
-User=ubuntu
-Environment=HOME=/home/ubuntu
+User=$RUSER
+Environment=HOME=$RHOME
 ExecStart=/usr/bin/xvfb-run -a -s "-screen 0 1280x800x24 -ac" /opt/linkory-app/linkory_app
 Restart=on-failure
 RestartSec=3

@@ -24,7 +24,7 @@ echo "==> 服务器上启动响应方（真实应用 + 虚拟显示），账号 
 rlog=/tmp/linkory-responder.log
 ssh -o BatchMode=yes "$HOST" "rm -f $rlog; pkill -f '[r]esponder_test' 2>/dev/null; true"
 ssh -n -o BatchMode=yes "$HOST" "$ENVS cd ~/linkory-build/linkory-app && ~/development/flutter/bin/flutter pub get >/dev/null 2>&1 && (nohup xvfb-run -a -s '-screen 0 1280x800x24 -ac' ~/development/flutter/bin/flutter test integration_test/responder_test.dart -d linux --dart-define=LINKORY_E2E_URL=$SERVER --dart-define=LINKORY_X_USER=$user --dart-define=LINKORY_X_PASS=$pass > $rlog 2>&1 < /dev/null &)"
-trap 'ssh -o BatchMode=yes "$HOST" "pkill -f '[r]esponder_test' 2>/dev/null; true" || true' EXIT
+trap 'ssh -o BatchMode=yes "$HOST" "pkill -f '\''[r]esponder_test'\'' 2>/dev/null; true" || true' EXIT
 
 echo "==> 本机发起方（等待对端上线，首次构建 Linux 调试版需要几分钟）"
 set +e

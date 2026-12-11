@@ -7,7 +7,13 @@ set -euo pipefail
 cd "$(dirname "$0")/../linkory-app"
 # CI passes VERSION (from the tag); locally it is read from pubspec.yaml.
 VERSION="${VERSION:-$(grep '^version:' pubspec.yaml | sed 's/version: *//; s/+.*//')}"
-flutter build macos --release --build-name="${VERSION%%-*}" ${BUILD_ARGS:-} # numeric x.y.z only; the suffix stays in the file name
+extra_args=()
+if [ -n "${BUILD_ARGS:-}" ]; then
+  read -r -a extra_args <<< "$BUILD_ARGS"
+fi
+flutter build macos --release --build-name="${VERSION%%-*}" "${extra_args[@]}" # numeric x.y.z only; the suffix stays in the file name
+TMP_DIRS=()
+trap 'for d in "${TMP_DIRS[@]:-}"; do [ -n "$d" ] && rm -rf "$d"; done' EXIT
 APP="build/macos/Build/Products/Release/连信 Linkory.app"
 OUT=build/Linkory-${VERSION}-macos.dmg
 ZIP=build/Linkory-${VERSION}-macos.zip
@@ -27,14 +33,15 @@ if [ -n "${SIGN_IDENTITY:-}" ]; then
   codesign --verify --deep --strict --verbose=2 "$APP"
   if [ -n "${NOTARY_APPLE_ID:-}" ]; then
     echo "==> notarize app"
-    tmpzip=$(mktemp -d)/app.zip
+    tmpzip_dir=$(mktemp -d); TMP_DIRS+=("$tmpzip_dir")
+    tmpzip="$tmpzip_dir/app.zip"
     ditto -c -k --sequesterRsrc --keepParent "$APP" "$tmpzip"
     notarize "$tmpzip"
     xcrun stapler staple "$APP"
   fi
 fi
 
-STAGE=$(mktemp -d)
+STAGE=$(mktemp -d); TMP_DIRS+=("$STAGE")
 cp -R "$APP" "$STAGE/连信 Linkory.app"
 ln -s /Applications "$STAGE/Applications"
 rm -f "$OUT"

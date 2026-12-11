@@ -12,7 +12,7 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   FLUTTER_VERSION: '3.47.7'
@@ -148,7 +148,7 @@ jobs:
       - name: Installer (Inno Setup) + portable zip
         shell: pwsh
         run: |
-          $v = "${{ env.VERSION }}".TrimStart('v')
+          $v = $env:VERSION.TrimStart('v')
           choco install innosetup -y --no-progress
           New-Item -ItemType Directory -Force dist | Out-Null
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$v" "installer\windows\linkory.iss"
@@ -315,11 +315,12 @@ jobs:
         run: |
           echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/linkory-release.jks"
           echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/linkory-release.jks" >> "$GITHUB_ENV"
-          echo "ANDROID_KEYSTORE_PASSWORD=${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" >> "$GITHUB_ENV"
-          echo "ANDROID_KEY_ALIAS=${{ secrets.ANDROID_KEY_ALIAS }}" >> "$GITHUB_ENV"
-          echo "ANDROID_KEY_PASSWORD=${{ secrets.ANDROID_KEY_PASSWORD }}" >> "$GITHUB_ENV"
       - name: Build apk (debug-signed unless a release keystore is configured)
         working-directory: linkory-app
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           V="${VERSION#v}"
           flutter pub get
@@ -337,6 +338,8 @@ jobs:
     name: Publish GitHub Release
     needs: [server, windows, macos, linux, android, web, admin]
     if: github.event_name == 'push'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -368,7 +371,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           # Changes since the previous release (stable tags compare with the previous stable one), grouped by commit type.
-          prev=$(git tag --sort=-v:refname | grep -E '^v[0-9]' | grep -vx "$TAG" | { if [[ "$TAG" == *-* ]]; then cat; else grep -v -- '-'; fi; } | head -1 || true)
+          prev=$(git -c versionsort.suffix=- tag --merged "$TAG" --sort=-v:refname | grep -E '^v[0-9]' | grep -vx "$TAG" | { if [[ "$TAG" == *-* ]]; then cat; else grep -v -- '-'; fi; } | head -1 || true)
           range="${prev:+$prev..}$TAG"
           pick() { git log "$range" --no-merges --format='%s' | grep -E "^$1(\(|:|!)" | sed -E 's/^[a-z]+(\([^)]*\))?!?: ?//' | sed 's/^/- /'; }
           section() { local t; t=$(pick "$1"); [ -n "$t" ] && printf '### %s\n\n%s\n\n' "$2" "$t" || true; }

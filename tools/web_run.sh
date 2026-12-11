@@ -26,17 +26,29 @@ if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
 fi
 
 echo "==> 构建服务端"
-bin=$(mktemp -d)/linkory-server
+tmpdir=$(mktemp -d)
+bin="$tmpdir/linkory-server"
 (cd linkory-server && go build -o "$bin" ./cmd/linkory-server)
 
 set -a; . linkory-server/.env.local; set +a
 export LINKORY_ADDR="127.0.0.1:$PORT" LINKORY_WEB_DIR="$WEB"
 # 本地调试：登录页可选「自建服务器」，例如填 https://linkory.dev99.cn（对方服务端需放行 http://127.0.0.1:$PORT）
 export LINKORY_WEB_ALLOW_CUSTOM_SERVER=true
-trap 'kill $SRV 2>/dev/null || true' EXIT INT TERM
+SRV=""
+trap '[ -n "$SRV" ] && kill "$SRV" 2>/dev/null || true; rm -rf "$tmpdir"' EXIT INT TERM
 "$bin" &
 SRV=$!
-for _ in $(seq 1 30); do curl -fs "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1 && break; sleep 0.3; done
+ready=0
+for _ in $(seq 1 30); do
+  if ! kill -0 "$SRV" 2>/dev/null; then
+    echo "服务端提前退出" >&2
+    wait "$SRV" || true
+    exit 1
+  fi
+  if curl -fs "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; then ready=1; break; fi
+  sleep 0.3
+done
+[ "$ready" = 1 ] || { echo "服务端未在预期时间内就绪" >&2; exit 1; }
 echo "==> 网页版已启动：http://127.0.0.1:$PORT   （Ctrl+C 停止）"
 [ "${NO_OPEN:-}" = 1 ] || open "http://127.0.0.1:$PORT" 2>/dev/null || true
-wait $SRV
+wait "$SRV"

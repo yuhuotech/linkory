@@ -9,7 +9,7 @@ COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X github.com/linkory/linkory-server/internal/httpapi.Version=${VERSION}" -o /out/linkory-server ./cmd/linkory-server
 
 FROM alpine:3.22
-RUN adduser -D -u 10001 linkory
+RUN apk add --no-cache ca-certificates && adduser -D -u 10001 linkory
 USER linkory
 COPY --from=build /out/linkory-server /usr/local/bin/linkory-server
 EXPOSE 8080

@@ -5,6 +5,8 @@ set -euo pipefail
 bundle="$1"; version="$2"; out="$3"; arch="${4:-amd64}"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 pkg=$(mktemp -d)
+trap 'rm -rf "$pkg"' EXIT
+deb_version="${version/-/~}" # Debian sorts 0.1.0~rc1 < 0.1.0, whereas 0.1.0-rc1 > 0.1.0 blocks upgrades
 install -d "$pkg/DEBIAN" "$pkg/opt/linkory-app" "$pkg/usr/share/applications" "$pkg/usr/bin"
 cp -r "$bundle"/. "$pkg/opt/linkory-app/"
 for n in 32 64 128 256 512; do
@@ -26,7 +28,7 @@ chmod 644 "$pkg/usr/share/applications/com.yuhuo.linkory.desktop"
 ln -s /opt/linkory-app/linkory_app "$pkg/usr/bin/linkory"
 cat > "$pkg/DEBIAN/control" <<CONTROL
 Package: linkory
-Version: ${version}
+Version: ${deb_version}
 Section: net
 Priority: optional
 Architecture: ${arch}
@@ -44,4 +46,3 @@ POST
 chmod 755 "$pkg/DEBIAN/postinst"
 mkdir -p "$out"
 dpkg-deb --build --root-owner-group "$pkg" "$out/Linkory-${version}-linux-${arch}.deb"
-rm -rf "$pkg"
