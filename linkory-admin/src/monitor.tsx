@@ -32,19 +32,28 @@ export function useMonitor(enabled: boolean): Monitor {
       return;
     }
     let live = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const controller = new AbortController();
+    const schedule = () => {
+      if (!live) return;
+      timer = setTimeout(poll, 5000);
+    };
     const poll = () => {
-      if (document.hidden) return;
+      if (!live) return;
+      if (document.hidden) {
+        schedule();
+        return;
+      }
       api<NonNullable<Monitor>>("monitor", { signal: controller.signal })
         .then((v) => live && setData(v))
-        .catch(() => {});
+        .catch(() => {})
+        .finally(schedule);
     };
     poll();
-    const timer = setInterval(poll, 5000);
     return () => {
       live = false;
       controller.abort();
-      clearInterval(timer);
+      if (timer) clearTimeout(timer);
     };
   }, [enabled]);
   return data;

@@ -16,7 +16,7 @@ import {
 import { date } from "./format";
 import { MonitorChips, useMonitor } from "./monitor";
 import { api, ApiError, setSession, type Me } from "./api";
-import { Row, Badge, Modal, ErrorBox, Detail } from "./shared";
+import { Row, Badge, Modal, ErrorBox, Detail, ErrorBoundary } from "./shared";
 import { Login } from "./Login";
 import { Overview } from "./Overview";
 import { Listing } from "./Listing";
@@ -48,6 +48,7 @@ export function App() {
     [reason, setReason] = useState(""),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
+    [modalError, setModalError] = useState(""),
     [notice, setNotice] = useState(""),
     [detail, setDetail] = useState<Row | null>(null),
     [detailTitle, setDetailTitle] = useState(""),
@@ -55,13 +56,24 @@ export function App() {
     [confirm, setConfirm] = useState(""),
     [version, setVersion] = useState(0);
   const busyRef = useRef(false);
+  const inspectAbortRef = useRef<AbortController | null>(null);
+  const keepNoticeRef = useRef(false);
   const write = me?.role === "admin";
   const monitor = useMonitor(!!me);
+  const clearOverlays = () => {
+    inspectAbortRef.current?.abort();
+    inspectAbortRef.current = null;
+    setPending(null);
+    setDetail(null);
+    setPreview(null);
+    setModalError("");
+  };
   const login = (value: Me | null) => {
     if (value) {
       setNotice("");
       setBootError("");
       setError("");
+      setModalError("");
     }
     setSession(value);
     setMe(value);
@@ -75,20 +87,25 @@ export function App() {
       })
       .finally(() => setBoot(false));
     const expire = () => {
+      clearOverlays();
       login(null);
-      setPending(null);
-      setDetail(null);
-      setPreview(null);
       setNotice("登录已失效，请重新登录");
     };
     window.addEventListener("admin-expired", expire);
-    return () => window.removeEventListener("admin-expired", expire);
+    return () => {
+      inspectAbortRef.current?.abort();
+      window.removeEventListener("admin-expired", expire);
+    };
   }, []);
   useEffect(() => {
     const change = () => {
       setSection(location.hash.slice(1) || "overview");
       setError("");
-      setNotice("");
+      if (keepNoticeRef.current) {
+        keepNoticeRef.current = false;
+      } else {
+        setNotice("");
+      }
     };
     window.addEventListener("hashchange", change);
     return () => window.removeEventListener("hashchange", change);
@@ -98,22 +115,30 @@ export function App() {
     localStorage.setItem("linkory-admin-theme", theme);
   }, [theme]);
   function action(title: string, path: string, body?: Row) {
+    inspectAbortRef.current?.abort();
+    setDetail(null);
     setReason("");
     setError("");
+    setModalError("");
     setPending({ title, path, body });
   }
   async function inspect(title: string, path: string) {
+    inspectAbortRef.current?.abort();
+    const controller = new AbortController();
+    inspectAbortRef.current = controller;
     setError("");
     try {
-      const d = await api(path);
+      const d = await api(path, { signal: controller.signal });
+      if (inspectAbortRef.current !== controller) return;
       setDetailTitle(title);
       setDetail(d);
     } catch (e) {
-      setError((e as Error).message);
+      if ((e as Error).name !== "AbortError") setError((e as Error).message);
     }
   }
   async function startPreview(kind: string, user_id?: number) {
     setError("");
+    setModalError("");
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
@@ -139,6 +164,12 @@ export function App() {
     return (
       <>
         <ErrorBox message={bootError} />
+        {notice && (
+          <div className="notice" role="status">
+            <CheckCircle size={16} />
+            {notice}
+          </div>
+        )}
         <Login done={login} />
       </>
     );
@@ -186,6 +217,7 @@ export function App() {
             onClick={async () => {
               try {
                 await api("auth/logout", { method: "POST" });
+                clearOverlays();
                 login(null);
               } catch (e) {
                 setError((e as Error).message);
@@ -197,6 +229,7 @@ export function App() {
           </button>
         </div>
       </aside>
+      <ErrorBoundary>
       <main className="workspace">
         <header className="page-header">
           <div>
@@ -254,7 +287,14 @@ export function App() {
         </footer>
       </main>
       {pending && (
-        <Modal title={pending.title} close={() => !busy && setPending(null)}>
+        <Modal
+          title={pending.title}
+          close={() => {
+            if (busy) return;
+            setModalError("");
+            setPending(null);
+          }}
+        >
           <p className="muted">
             此操作将记录操作者、目标和理由。请核对目标后执行。
           </p>
@@ -269,9 +309,15 @@ export function App() {
               placeholder="说明操作原因，例如用户申请或故障排查"
             />
           </label>
-          <ErrorBox message={error} />
+          <ErrorBox message={modalError} />
           <div className="dialog-actions">
-            <button disabled={busy} onClick={() => setPending(null)}>
+            <button
+              disabled={busy}
+              onClick={() => {
+                setModalError("");
+                setPending(null);
+              }}
+            >
               取消
             </button>
             <button
@@ -281,7 +327,7 @@ export function App() {
                 if (busyRef.current) return;
                 busyRef.current = true;
                 setBusy(true);
-                setError("");
+                setModalError("");
                 try {
                   await api(pending.path, {
                     method: pending.path === "retention" ? "PUT" : "POST",
@@ -291,7 +337,7 @@ export function App() {
                   setNotice("操作已完成");
                   refresh();
                 } catch (e) {
-                  setError((e as Error).message);
+                  setModalError((e as Error).message);
                 } finally {
                   busyRef.current = false;
                   setBusy(false);
@@ -312,7 +358,14 @@ export function App() {
         </Modal>
       )}
       {preview && (
-        <Modal title="确认数据清理范围" close={() => !busy && setPreview(null)}>
+        <Modal
+          title="确认数据清理范围"
+          close={() => {
+            if (busy) return;
+            setModalError("");
+            setPreview(null);
+          }}
+        >
           <p className="danger-text">
             数据删除不可撤销。注销账号还会冻结账号、撤销会话并删除关联数据；客户端本地文件不会被删除。
           </p>
@@ -370,9 +423,15 @@ export function App() {
               onChange={(e) => setConfirm(e.target.value)}
             />
           </label>
-          <ErrorBox message={error} />
+          <ErrorBox message={modalError} />
           <div className="dialog-actions">
-            <button disabled={busy} onClick={() => setPreview(null)}>
+            <button
+              disabled={busy}
+              onClick={() => {
+                setModalError("");
+                setPreview(null);
+              }}
+            >
               取消
             </button>
             <button
@@ -382,7 +441,7 @@ export function App() {
                 if (busyRef.current) return;
                 busyRef.current = true;
                 setBusy(true);
-                setError("");
+                setModalError("");
                 try {
                   await api("jobs", {
                     method: "POST",
@@ -390,10 +449,13 @@ export function App() {
                   });
                   setPreview(null);
                   setNotice("清理任务已排队，可在数据保留页面查看进度");
-                  location.hash = "retention";
+                  if (location.hash.slice(1) !== "retention") {
+                    keepNoticeRef.current = true;
+                    location.hash = "retention";
+                  }
                   refresh();
                 } catch (e) {
-                  setError((e as Error).message);
+                  setModalError((e as Error).message);
                 } finally {
                   busyRef.current = false;
                   setBusy(false);
@@ -405,6 +467,7 @@ export function App() {
           </div>
         </Modal>
       )}
+      </ErrorBoundary>
     </div>
   );
 }

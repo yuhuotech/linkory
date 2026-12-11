@@ -38,6 +38,41 @@ export const active = [
   "TRANSFERRING",
   "VERIFYING",
 ];
+function ownString(map: Record<string, string>, key: unknown): string | undefined {
+  if (typeof key !== "string") return undefined;
+  return Object.hasOwn(map, key) ? map[key] : undefined;
+}
+
+function formatJson(value: unknown): string {
+  if (typeof value !== "string") return JSON.stringify(value, null, 2);
+  try {
+    return JSON.stringify(JSON.parse(value), null, 2);
+  } catch {
+    return value;
+  }
+}
+
+export class ErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean }
+> {
+  state = { hasError: false };
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="empty">
+          <ErrorBox message="页面渲染出现异常，请刷新或重新加载" />
+          <button onClick={() => this.setState({ hasError: false })}>重试渲染</button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export function Badge({ value }: { value: string }) {
   return (
     <span
@@ -50,7 +85,7 @@ export function Badge({ value }: { value: string }) {
             : "")
       }
     >
-      {statusNames[value] || value}
+      {ownString(statusNames, value) || value}
     </span>
   );
 }
@@ -279,18 +314,6 @@ export function Table({
                       date(r[k])
                     ) : k === "size" ? (
                       bytes(r[k])
-                    ) : k === "disabled_at" ? (
-                      r[k] ? (
-                        "已封禁"
-                      ) : (
-                        "正常"
-                      )
-                    ) : k === "revoked_at" ? (
-                      r[k] ? (
-                        "已移除"
-                      ) : (
-                        "有效"
-                      )
                     ) : k === "status" || k === "result" ? (
                       <Badge value={r[k]} />
                     ) : k === "mode" ? (
@@ -332,28 +355,34 @@ export function Detail({ data }: { data: Row }) {
           .filter(([k]) => k !== "devices")
           .map(([k, v]) => (
             <React.Fragment key={k}>
-              <dt>{labels[k] || k}</dt>
+              <dt>{ownString(labels, k) || k}</dt>
               <dd>
                 {k.endsWith("_at") ? (
                   date(v)
                 ) : k === "size" ? (
                   bytes(v)
                 ) : k === "spec_json" || k === "counts_json" ? (
-                  <pre>
-                    {JSON.stringify(
-                      typeof v === "string" ? JSON.parse(v) : v,
-                      null,
-                      2,
-                    )}
-                  </pre>
+                  <pre>{formatJson(v)}</pre>
+                ) : k === "status" || k === "result" ? (
+                  ownString(statusNames, v) || String(v ?? "—")
+                ) : k === "mode" ? (
+                  v === "lan" ? (
+                    "局域网直连"
+                  ) : v === "relay" ? (
+                    "服务器中转"
+                  ) : (
+                    String(v ?? "—")
+                  )
                 ) : typeof v === "boolean" ? (
                   v ? (
                     "是"
                   ) : (
                     "否"
                   )
+                ) : typeof v === "object" && v !== null ? (
+                  JSON.stringify(v)
                 ) : (
-                  statusNames[v] || String(v ?? "—")
+                  String(v ?? "—")
                 )}
               </dd>
             </React.Fragment>

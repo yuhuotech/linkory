@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Eye,
   ChevronLeft,
@@ -22,20 +22,49 @@ export function Retention({
   const policy = useLoad<Row>("retention?revision=" + version),
     [jobPage, setJobPage] = useState(1),
     jobs = useLoad<Page>("jobs?page=" + jobPage + "&revision=" + version),
-    [form, setForm] = useState<Row>({
-      offline_days: 30,
-      delivered_days: 0,
-      transfer_days: 0,
-    });
+    [form, setForm] = useState<Record<string, string>>({
+      offline_days: "30",
+      delivered_days: "0",
+      transfer_days: "0",
+    }),
+    [formError, setFormError] = useState("");
+  const jobsLoadingRef = useRef(jobs.loading);
+  jobsLoadingRef.current = jobs.loading;
   useEffect(() => {
-    if (policy.data) setForm(policy.data);
+    if (policy.data) {
+      setForm({
+        offline_days: String(policy.data.offline_days ?? 30),
+        delivered_days: String(policy.data.delivered_days ?? 0),
+        transfer_days: String(policy.data.transfer_days ?? 0),
+      });
+      setFormError("");
+    }
   }, [policy.data]);
   useEffect(() => {
     const id = setInterval(() => {
-      if (!document.hidden) jobs.reload();
+      if (!document.hidden && !jobsLoadingRef.current) jobs.reload();
     }, 5000);
     return () => clearInterval(id);
   }, []);
+  function submitPolicy() {
+    const parsed = {
+      offline_days: Number(form.offline_days),
+      delivered_days: Number(form.delivered_days),
+      transfer_days: Number(form.transfer_days),
+    };
+    const validInt = (raw: string, n: number, min: number, max: number) =>
+      raw.trim() !== "" && Number.isInteger(n) && n >= min && n <= max;
+    if (
+      !validInt(form.offline_days, parsed.offline_days, 1, 365) ||
+      !validInt(form.delivered_days, parsed.delivered_days, 0, 3650) ||
+      !validInt(form.transfer_days, parsed.transfer_days, 0, 3650)
+    ) {
+      setFormError("请输入合法整数：未送达消息 1–365 天，其余 0–3650 天");
+      return;
+    }
+    setFormError("");
+    action("修改数据保留策略", "retention", parsed);
+  }
   return (
     <>
       <section className="panel">
@@ -44,7 +73,7 @@ export function Retention({
           参数保存到数据库，定期按创建时间清理；已送达消息与终态传输记录的 0
           表示不自动清理。不会删除活动文件任务。
         </p>
-        <ErrorBox message={policy.error} />
+        <ErrorBox message={policy.error || formError} />
         <div className="policy-fields">
           {[
             ["offline_days", "未送达消息（1–365 天）"],
@@ -55,13 +84,15 @@ export function Retention({
               {label}
               <input
                 type="number"
+                step={1}
                 min={k === "offline_days" ? 1 : 0}
                 max={k === "offline_days" ? 365 : 3650}
                 disabled={!write || !policy.data}
-                value={form[k]}
-                onChange={(e) =>
-                  setForm((v) => ({ ...v, [k]: Number(e.target.value) }))
-                }
+                value={form[k] ?? ""}
+                onChange={(e) => {
+                  setFormError("");
+                  setForm((v) => ({ ...v, [k]: e.target.value }));
+                }}
               />
             </label>
           ))}
@@ -71,7 +102,7 @@ export function Retention({
             <button
               className="primary"
               disabled={!policy.data}
-              onClick={() => action("修改数据保留策略", "retention", form)}
+              onClick={submitPolicy}
             >
               保存策略
             </button>

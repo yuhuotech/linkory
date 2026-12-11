@@ -3,6 +3,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { act } from "react";
 import { App } from "./App";
+import { Detail } from "./shared";
 
 type Call = { method: string; path: string; body: any; csrf: string | null };
 let calls: Call[];
@@ -32,6 +33,11 @@ function handle(method: string, path: string): [number, any] {
   if (path.startsWith("overview")) return [200, overview];
   if (path === "monitor") return [200, { current: sample, history: [sample, { ...sample, cpu_percent: 7.5 }] }];
   if (path.startsWith("users?")) return [200, page([alice])];
+  if (path === "users/11") return [200, { ...alice, devices: [] }];
+  if (path === "retention/preview" && method === "POST")
+    return [200, { preview_id: "pv-1", spec: { kind: "user_messages", user_id: 11, cutoff: "2026-01-01T00:00:00Z" }, counts: { messages: 2 }, expires_at: "2099-01-01T00:00:00Z" }];
+  if (path === "jobs" && method === "POST") return [202, { id: "job-1" }];
+  if (path.startsWith("retention")) return [200, { offline_days: 30, delivered_days: 0, transfer_days: 0 }];
   if (path.startsWith("users/") && method === "POST") return [204, null];
   return [200, page([])];
 }
@@ -126,11 +132,48 @@ describe("overview", () => {
 });
 
 describe("console", () => {
-  it("restores a live session on load and returns to sign-in when it expires", async () => {
+  it("restores a live session on load and returns to sign-in with an expiry notice when it expires", async () => {
     render(<App />);
     expect(await screen.findByText("运行概览", { selector: "h1" })).toBeInTheDocument();
     act(() => { window.dispatchEvent(new Event("admin-expired")); });
     expect(await screen.findByRole("button", { name: "登录后台" })).toBeInTheDocument();
+    expect(screen.getByText("登录已失效，请重新登录")).toBeInTheDocument();
+  });
+
+  it("renders user-controlled prototype keys, status-like names and malformed spec_json safely in Detail", () => {
+    render(
+      <Detail
+        data={{
+          username: "__proto__",
+          name: "toString",
+          file_name: "online",
+          status: "FAILED",
+          mode: "lan",
+          spec_json: "{broken json",
+        }}
+      />,
+    );
+    expect(screen.getByText("__proto__")).toBeInTheDocument();
+    expect(screen.getByText("toString")).toBeInTheDocument();
+    expect(screen.getByText("online")).toBeInTheDocument();
+    expect(screen.getByText("失败")).toBeInTheDocument();
+    expect(screen.getByText("局域网直连")).toBeInTheDocument();
+    expect(screen.getByText("{broken json")).toBeInTheDocument();
+  });
+
+  it("preserves the queued notice when creating a deletion job navigates to retention", async () => {
+    location.hash = "users";
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByText("alice");
+    await user.click(screen.getByRole("button", { name: "更多操作" }));
+    await user.click(await screen.findByText("清理消息记录…"));
+    const dialog = await screen.findByRole("dialog");
+    await user.type(within(dialog).getByLabelText("操作理由"), "清理历史");
+    await user.type(within(dialog).getByLabelText("输入“删除”确认"), "删除");
+    await user.click(within(dialog).getByRole("button", { name: "创建删除任务" }));
+    expect(await screen.findByText("数据保留", { selector: "h1" })).toBeInTheDocument();
+    expect(screen.getByText("清理任务已排队，可在数据保留页面查看进度")).toBeInTheDocument();
   });
 
   it("lets an admin ban a user only with a reason, sending the CSRF token", async () => {

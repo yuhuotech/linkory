@@ -28,6 +28,7 @@ export async function api<T = any>(
   options.signal?.addEventListener("abort", cancel, { once: true });
   const timeout = setTimeout(() => controller.abort(), 15000);
   let response: Response;
+  let data: any;
   try {
     response = await fetch("/api/admin/v1/" + path, {
       method,
@@ -46,6 +47,8 @@ export async function api<T = any>(
       body:
         options.body === undefined ? undefined : JSON.stringify(options.body),
     });
+    data =
+      response.status === 204 ? null : await response.json().catch(() => null);
   } catch (error) {
     if (options.signal?.aborted) throw error;
     throw new ApiError(
@@ -58,22 +61,20 @@ export async function api<T = any>(
     clearTimeout(timeout);
     options.signal?.removeEventListener("abort", cancel);
   }
-  const data =
-    response.status === 204 ? null : await response.json().catch(() => null);
+  const errorMessages: Record<string, string> = {
+    internal: "服务暂时不可用，请稍后重试",
+    unauthorized: "管理会话已失效，请重新登录",
+    forbidden: "权限不足或请求校验失败",
+    not_found: "记录不存在或已被删除",
+    bad_request: "输入格式不正确，请检查后重试",
+  };
   if (!response.ok) {
     if (response.status === 401 && csrf && !path.includes("auth/login"))
       window.dispatchEvent(new Event("admin-expired"));
+    const code = typeof data?.code === "string" ? data.code : "";
     throw new ApiError(
       response.status,
-      (
-        {
-          internal: "服务暂时不可用，请稍后重试",
-          unauthorized: "管理会话已失效，请重新登录",
-          forbidden: "权限不足或请求校验失败",
-          not_found: "记录不存在或已被删除",
-          bad_request: "输入格式不正确，请检查后重试",
-        } as Record<string, string>
-      )[data?.code] ||
+      (Object.hasOwn(errorMessages, code) ? errorMessages[code] : undefined) ||
         data?.message ||
         `请求失败 (${response.status})`,
     );
