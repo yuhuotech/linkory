@@ -303,4 +303,26 @@ func TestWebHandlerGzipHeadNotModifiedAndRange(t *testing.T) {
 	if rec.Code != 206 || rec.Body.String() != "console" {
 		t.Fatalf("Range with gzip corrupted body: code=%d enc=%q body=%q", rec.Code, rec.Header().Get("Content-Encoding"), rec.Body.String())
 	}
+
+	// 4. Zero-byte static file with Accept-Encoding: gzip must never advertise Content-Encoding: gzip with 0 bytes (RFC 1952).
+	os.WriteFile(filepath.Join(dir, "empty.js"), nil, 0o644)
+	req = httptest.NewRequest("GET", "/empty.js", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("empty.js status=%d", rec.Code)
+	}
+	if rec.Header().Get("Content-Encoding") == "gzip" {
+		zr, err := gzip.NewReader(rec.Body)
+		if err != nil {
+			t.Fatalf("invalid empty gzip body: %v", err)
+		}
+		b, err := io.ReadAll(zr)
+		if err != nil || len(b) != 0 {
+			t.Fatalf("empty gzip decode: %v len=%d", err, len(b))
+		}
+	} else if rec.Body.Len() != 0 {
+		t.Fatalf("empty.js unexpected body len=%d", rec.Body.Len())
+	}
 }

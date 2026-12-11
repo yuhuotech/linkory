@@ -11,7 +11,7 @@ extra_args=()
 if [ -n "${BUILD_ARGS:-}" ]; then
   read -r -a extra_args <<< "$BUILD_ARGS"
 fi
-flutter build macos --release --build-name="${VERSION%%-*}" "${extra_args[@]}" # numeric x.y.z only; the suffix stays in the file name
+flutter build macos --release --build-name="${VERSION%%-*}" ${extra_args[@]+"${extra_args[@]}"} # numeric x.y.z only; the suffix stays in the file name
 TMP_DIRS=()
 trap 'for d in "${TMP_DIRS[@]:-}"; do [ -n "$d" ] && rm -rf "$d"; done' EXIT
 APP="build/macos/Build/Products/Release/连信 Linkory.app"

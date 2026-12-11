@@ -247,3 +247,101 @@ func TestMessageMaxBytesAndUUIDNormalization(t *testing.T) {
 		t.Fatalf("compact UUID did not deduplicate: %v vs %v", ack2, ack1)
 	}
 }
+
+func TestConcurrentMessageIdempotencyAndConversationCreation(t *testing.T) {
+	h := setup(t)
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	db, err := database.Open(os.Getenv("LINKORY_TEST_DSN"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	call(h, "POST", "/api/v1/auth/register", "", map[string]any{"username": "conc-msg", "password": "password123"})
+	a, b := login(t, h, "conc-msg", "Mac"), login(t, h, "conc-msg", "Win")
+	aid, bid := a["device_id"].(string), b["device_id"].(string)
+	wsA := dial(t, srv, a["access_token"].(string))
+	wsB := dial(t, srv, b["access_token"].(string))
+	wsA.expect("presence.snapshot")
+	wsB.expect("presence.snapshot")
+
+	// First messages sent concurrently in opposite directions must both create/resolve the same conversation cleanly.
+	errCh := make(chan error, 2)
+	go func() {
+		wsA.send("message.send", map[string]any{"client_msg_id": "33333333-3333-4333-8333-333333333331", "to_device_id": bid, "type": "text", "content": "a->b"})
+		errCh <- nil
+	}()
+	go func() {
+		wsB.send("message.send", map[string]any{"client_msg_id": "33333333-3333-4333-8333-333333333332", "to_device_id": aid, "type": "text", "content": "b->a"})
+		errCh <- nil
+	}()
+	<-errCh
+	<-errCh
+	_ = wsA.expect("message.ack")
+	_ = wsB.expect("message.ack")
+
+	// Concurrent direct Store.Save calls with the same client_msg_id must deduplicate under InnoDB REPEATABLE READ.
+	var uid uint64
+	if err := db.QueryRow(`SELECT user_id FROM devices WHERE id=?`, aid).Scan(&uid); err != nil {
+		t.Fatal(err)
+	}
+	store := &messaging.Store{DB: db}
+	const workers = 6
+	start := make(chan struct{})
+	resIDs := make(chan string, workers)
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			<-start
+			m, _, err := store.Save(context.Background(), uid, aid, bid, "44444444-4444-4444-8444-444444444444", "text", "race")
+			if err != nil {
+				errs <- err
+				return
+			}
+			resIDs <- m.ID
+		}()
+	}
+	close(start)
+	var firstID string
+	for i := 0; i < workers; i++ {
+		select {
+		case err := <-errs:
+			t.Fatalf("concurrent duplicate Save failed: %v", err)
+		case id := <-resIDs:
+			if firstID == "" {
+				firstID = id
+			} else if id != firstID {
+				t.Fatalf("mismatched deduplicated message IDs: %s vs %s", id, firstID)
+			}
+		}
+	}
+
+	// Same-device second session changing password must immediately disconnect the older session's WS.
+	code, second := call(h, "POST", "/api/v1/auth/login", "", map[string]any{
+		"username": "conc-msg",
+		"password": "password123",
+		"device":   map[string]any{"device_id": aid, "name": "Mac", "type": "macos", "public_key": "pk-mac"},
+	})
+	if code != 200 {
+		t.Fatalf("same-device relogin: %d %v", code, second)
+	}
+	code, out := call(h, "POST", "/api/v1/auth/password", second["access_token"].(string), map[string]any{
+		"old_password": "password123",
+		"new_password": "newpassword456",
+	})
+	if code != 204 {
+		t.Fatalf("change password: %d %v", code, out)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for {
+		_, _, err := wsA.c.Read(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				t.Fatal("older session WS on same device must be disconnected after password change")
+			}
+			break
+		}
+	}
+}

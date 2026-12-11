@@ -397,7 +397,13 @@ func (s *Service) changePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	if _, e = tx.ExecContext(r.Context(), `UPDATE admin_accounts SET password_hash=? WHERE id=?`, newHash, p.ID); e == nil {
+	res, e := tx.ExecContext(r.Context(), `UPDATE admin_accounts SET password_hash=? WHERE id=? AND password_hash=? AND disabled_at IS NULL`, newHash, p.ID, hash)
+	if e == nil {
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			apiutil.Fail(w, apiutil.Err(409, "conflict", "账号状态或密码已变更，请重新登录后重试"))
+			return
+		}
 		_, e = tx.ExecContext(r.Context(), `DELETE FROM admin_sessions WHERE admin_id=? AND token_hash<>?`, p.ID, digest(p.token))
 	}
 	if e == nil {

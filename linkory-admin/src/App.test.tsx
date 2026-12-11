@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { act } from "react";
+import { api } from "./api";
 import { App } from "./App";
 import { Detail } from "./shared";
 
@@ -220,5 +221,23 @@ describe("console", () => {
     await user.click(await screen.findByRole("button", { name: /切换主题/ }));
     expect(document.documentElement.dataset.theme).toBe("dark");
     expect(localStorage.getItem("linkory-admin-theme")).toBe("dark");
+  });
+
+  it("propagates abort errors while reading response JSON instead of returning null", async () => {
+    const ac = new AbortController();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() =>
+        Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => {
+            ac.abort();
+            return Promise.reject(new DOMException("Aborted", "AbortError"));
+          },
+        } as unknown as Response),
+      ),
+    );
+    await expect(api("overview", { signal: ac.signal })).rejects.toThrow(/Aborted/);
   });
 });

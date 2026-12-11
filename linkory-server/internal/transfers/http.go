@@ -38,8 +38,8 @@ type Handler struct {
 type relay struct {
 	pr              *io.PipeReader
 	pw              *io.PipeWriter
-	senderIn        chan struct{}
 	receiverIn      chan struct{}
+	started         chan struct{}
 	aborted         chan struct{}
 	done            int
 	senderClaimed   bool
@@ -281,7 +281,13 @@ func (h *Handler) attach(id string, sender bool) (*relay, bool) {
 	rl := h.relays[id]
 	if rl == nil || rl.closed {
 		pr, pw := io.Pipe()
-		rl = &relay{pr: pr, pw: pw, senderIn: make(chan struct{}), receiverIn: make(chan struct{}), aborted: make(chan struct{})}
+		rl = &relay{
+			pr:         pr,
+			pw:         pw,
+			receiverIn: make(chan struct{}),
+			started:    make(chan struct{}),
+			aborted:    make(chan struct{}),
+		}
 		h.relays[id] = rl
 	}
 	if sender {
@@ -289,7 +295,6 @@ func (h *Handler) attach(id string, sender bool) (*relay, bool) {
 			return nil, false
 		}
 		rl.senderClaimed = true
-		close(rl.senderIn)
 		return rl, true
 	}
 	if rl.receiverClaimed {
@@ -352,6 +357,13 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 	defer h.finish(t.ID, rl)
 	select {
 	case <-rl.receiverIn:
+		// Guard against Go's random select choice when receiverIn and aborted are both closed.
+		select {
+		case <-rl.aborted:
+			apiutil.Fail(w, apiutil.Err(409, "invalid_state", "transfer was cancelled"))
+			return
+		default:
+		}
 	case <-rl.aborted:
 		apiutil.Fail(w, apiutil.Err(409, "invalid_state", "transfer was cancelled"))
 		return
@@ -371,13 +383,23 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 	}()
 	moved, active, err := h.Svc.StartRelay(r.Context(), t.ID)
 	if err != nil {
+		h.release(t.ID, rl)
 		apiutil.Fail(w, err)
 		return
 	}
 	if !active {
+		h.release(t.ID, rl)
 		apiutil.Fail(w, apiutil.Err(409, "invalid_state", "transfer is no longer active"))
 		return
 	}
+	h.mu.Lock()
+	if rl.closed {
+		h.mu.Unlock()
+		apiutil.Fail(w, apiutil.Err(409, "invalid_state", "transfer was cancelled"))
+		return
+	}
+	close(rl.started)
+	h.mu.Unlock()
 	if moved {
 		if cur, gerr := h.Svc.Get(context.WithoutCancel(r.Context()), t.ID, t.Sender); gerr == nil {
 			h.notifyBoth(cur, "transfer.start")
@@ -438,7 +460,13 @@ func (h *Handler) download(w http.ResponseWriter, r *http.Request) {
 	}
 	defer h.finish(t.ID, rl)
 	select {
-	case <-rl.senderIn:
+	case <-rl.started:
+		select {
+		case <-rl.aborted:
+			apiutil.Fail(w, apiutil.Err(409, "invalid_state", "transfer was cancelled"))
+			return
+		default:
+		}
 	case <-rl.aborted:
 		apiutil.Fail(w, apiutil.Err(409, "invalid_state", "transfer was cancelled"))
 		return

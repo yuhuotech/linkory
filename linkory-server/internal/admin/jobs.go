@@ -254,12 +254,10 @@ func (s *Service) createJob(w http.ResponseWriter, r *http.Request) {
 		apiutil.Fail(w, e)
 		return
 	}
-	if e = s.checkUserDB(r.Context(), tx, spec); e != nil {
-		apiutil.Fail(w, e)
-		return
-	}
 	var deviceIDs []map[string]any
 	if spec.Kind == "user_delete" {
+		// Lock the user row first so no concurrent transfer can be created, then use a locking current
+		// read (FOR SHARE) on transfer_tasks to bypass InnoDB REPEATABLE READ snapshots.
 		var uid uint64
 		e = tx.QueryRowContext(r.Context(), `SELECT id FROM users WHERE id=? FOR UPDATE`, spec.UserID).Scan(&uid)
 		if e == sql.ErrNoRows {
@@ -268,7 +266,7 @@ func (s *Service) createJob(w http.ResponseWriter, r *http.Request) {
 		}
 		if e == nil {
 			var activeCount int
-			e = tx.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM transfer_tasks WHERE user_id=? AND NOT (`+terminalSQL+`)`, uid).Scan(&activeCount)
+			e = tx.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM transfer_tasks WHERE user_id=? AND NOT (`+terminalSQL+`) FOR SHARE`, uid).Scan(&activeCount)
 			if e == nil && activeCount > 0 {
 				apiutil.Fail(w, apiutil.Err(409, "active_transfers", "有新活动传输，请重新预览"))
 				return
@@ -283,6 +281,9 @@ func (s *Service) createJob(w http.ResponseWriter, r *http.Request) {
 		if e == nil {
 			deviceIDs, e = query(r.Context(), tx, `SELECT id FROM devices WHERE user_id=?`, uid)
 		}
+	} else if e = s.checkUserDB(r.Context(), tx, spec); e != nil {
+		apiutil.Fail(w, e)
+		return
 	}
 	id := uuid.NewString()
 	if e == nil {

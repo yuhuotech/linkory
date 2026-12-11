@@ -116,7 +116,7 @@ func (g *gzipResponse) WriteHeader(code int) {
 		return
 	}
 	g.wroteHeader = true
-	if code == http.StatusNoContent || code == http.StatusNotModified || code >= 400 || g.Header().Get("Content-Encoding") != "" {
+	if code < 200 || code >= 300 || code == http.StatusNoContent || g.Header().Get("Content-Encoding") != "" || g.Header().Get("Content-Length") == "0" {
 		g.bypass = true
 		g.ResponseWriter.WriteHeader(code)
 		return
@@ -142,6 +142,11 @@ func (g *gzipResponse) Write(b []byte) (int, error) {
 func (g *gzipResponse) Close() {
 	if g.gz != nil {
 		_ = g.gz.Close()
+		return
+	}
+	if !g.bypass && g.wroteHeader && g.Header().Get("Content-Encoding") == "gzip" {
+		gz := gzip.NewWriter(g.ResponseWriter)
+		_ = gz.Close()
 	}
 }
 

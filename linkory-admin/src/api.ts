@@ -47,8 +47,16 @@ export async function api<T = any>(
       body:
         options.body === undefined ? undefined : JSON.stringify(options.body),
     });
-    data =
-      response.status === 204 ? null : await response.json().catch(() => null);
+    if (response.status === 204) {
+      data = null;
+    } else {
+      try {
+        data = await response.json();
+      } catch (error) {
+        if (controller.signal.aborted) throw error;
+        data = null;
+      }
+    }
   } catch (error) {
     if (options.signal?.aborted) throw error;
     throw new ApiError(

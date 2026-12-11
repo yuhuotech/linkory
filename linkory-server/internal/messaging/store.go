@@ -93,14 +93,15 @@ func (s *Store) Save(ctx context.Context, userID uint64, from, to, clientID, typ
 	if _, err = tx.ExecContext(ctx, `INSERT IGNORE INTO conversations(id,user_id,device_lo,device_hi) VALUES(?,?,?,?)`, convID, userID, lo, hi); err != nil {
 		return nil, false, err
 	}
-	if err = tx.QueryRowContext(ctx, `SELECT id FROM conversations WHERE device_lo=? AND device_hi=?`, lo, hi).Scan(&convID); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT id FROM conversations WHERE device_lo=? AND device_hi=? FOR SHARE`, lo, hi).Scan(&convID); err != nil {
 		return nil, false, err
 	}
 	id := uuid.NewString()
 	_, err = tx.ExecContext(ctx, `INSERT INTO messages(id,conversation_id,client_msg_id,sender_device_id,receiver_device_id,msg_type,content) VALUES(?,?,?,?,?,?,?)`,
 		id, convID, clientID, from, to, typ, content)
 	if err != nil {
-		if existing, e := s.byClientID(ctx, tx, from, clientID); e == nil { // lost an idempotency race
+		// Current read (FOR SHARE) bypasses the REPEATABLE READ snapshot to see the winning row.
+		if existing, e := s.byClientIDLocked(ctx, tx, from, clientID); e == nil { // lost an idempotency race
 			return existing, true, nil
 		}
 		return nil, false, err
@@ -133,6 +134,10 @@ func (s *Store) get(ctx context.Context, id string) (*Message, error) {
 
 func (s *Store) byClientID(ctx context.Context, db dbQuerier, from, clientID string) (*Message, error) {
 	return scan(db.QueryRowContext(ctx, `SELECT `+msgCols+` FROM messages WHERE sender_device_id=? AND client_msg_id=?`, from, clientID))
+}
+
+func (s *Store) byClientIDLocked(ctx context.Context, db dbQuerier, from, clientID string) (*Message, error) {
+	return scan(db.QueryRowContext(ctx, `SELECT `+msgCols+` FROM messages WHERE sender_device_id=? AND client_msg_id=? FOR SHARE`, from, clientID))
 }
 
 // MarkDelivered flags a message as delivered; only the receiver may do so. Returns the message if newly marked.

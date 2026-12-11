@@ -440,6 +440,19 @@ func (s *Service) ChangePassword(ctx context.Context, p Principal, oldPw, newPw 
 		}
 	}
 	rows.Close()
+	// Also gather other active sessions on the calling device so their live WebSockets are dropped.
+	sameRows, err := tx.QueryContext(ctx, `SELECT id FROM device_sessions WHERE device_id=? AND id<>? AND revoked_at IS NULL`, p.DeviceID, p.SessionID)
+	if err != nil {
+		return err
+	}
+	var sameDeviceOtherSessions []string
+	for sameRows.Next() {
+		var sid string
+		if sameRows.Scan(&sid) == nil {
+			sameDeviceOtherSessions = append(sameDeviceOtherSessions, sid)
+		}
+	}
+	sameRows.Close()
 	if _, err := tx.ExecContext(ctx, `UPDATE device_sessions s JOIN devices d ON d.id=s.device_id
 		SET s.revoked_at=UTC_TIMESTAMP(3) WHERE d.user_id=? AND s.id<>? AND s.revoked_at IS NULL`, p.UserID, p.SessionID); err != nil {
 		return err
@@ -450,6 +463,11 @@ func (s *Service) ChangePassword(ctx context.Context, p Principal, oldPw, newPw 
 	s.limiter.Reset(key)
 	if s.OnRevoke != nil && len(others) > 0 {
 		s.OnRevoke(others)
+	}
+	if s.OnLogout != nil {
+		for _, sid := range sameDeviceOtherSessions {
+			s.OnLogout(p.DeviceID, sid)
+		}
 	}
 	return nil
 }
